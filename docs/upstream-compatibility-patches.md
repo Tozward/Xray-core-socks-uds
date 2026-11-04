@@ -72,3 +72,28 @@ Vision path in the separately mandatory non-race protocol step alongside the
 existing stock-preconnect controls. Existing adapter, cache, ownership and
 native IO race tests remain enabled. This boundary does not certify upstream
 Vision filter state as race-free and does not introduce a production workaround.
+
+## NATIVE-HOST-001 — host-owned address-family admission
+
+The optional Sing native integration exposes `ContextWithHostPolicy` with a
+zero-default `HostPolicy{IPv4Only: false}`. The macOS single-process DNS host uses
+`IPv4Only: true` to preserve its former sing-box order: TCP/UDP DNS on port53 is
+admitted for interception, then IPv6 data is rejected by `JudgeFlow` before a
+successful TCP handshake. A late Xray blackhole rule alone is not equivalent.
+
+Only `proxy/singtun` integration files change. Policy is captured before context
+detachment, copied into the stack owner, and read only at flow admission. There
+is no new per-packet loop, timer, listener, route manager, forwarding hop or
+change to Vision, VLESS preconnect, Xray routing/sniffing, or Sing stack IO.
+Ordinary/Android callers do not set this context and retain their former policy.
+
+Regressions cover zero/default and enabled TCP/UDP families, DNS ordering,
+constructor propagation, actual in-memory IPv6 TCP refusal before handshake,
+and successful IPv4 payload forwarding. The separate Mac host uses one retained
+original FD and the existing supplied-FD duplicate path across core generations.
+
+When upstream provides equivalent supported host admission in its native TUN
+API, prefer it after these regressions and the Mac DNS-before-family contract
+pass. This is an adapter API, not a patch to upstream stack/protocol algorithms.
+The separate Darwin DNS raw-constructor/worker ownership proposal has its own
+sing-box ledger under the Mac host project and must be updated independently.

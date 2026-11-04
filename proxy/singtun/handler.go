@@ -32,6 +32,7 @@ type Handler struct {
 	ctx    context.Context
 	config *Config
 	native *tun.Handler
+	policy HostPolicy
 	mu     sync.Mutex
 	run    *stackSession
 	closed bool
@@ -52,9 +53,10 @@ func NewHandler(ctx context.Context, config *Config) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	policy, _ := ctx.Value(hostPolicyKey{}).(HostPolicy)
 	return &Handler{
 		ctx: core.ToBackgroundDetachedContext(ctx), config: config,
-		native: object.(*tun.Handler),
+		native: object.(*tun.Handler), policy: policy,
 	}, nil
 }
 
@@ -105,7 +107,7 @@ func (h *Handler) options() stun.Options {
 // uses this same path in tests; it introduces no production forwarding shim.
 func (h *Handler) startDevice(device stun.Tun, options stun.Options) (*stackSession, error) {
 	ctx, cancel := context.WithCancel(h.ctx)
-	flows := &flowHandler{native: h.native, mtu: int(h.config.Mtu)}
+	flows := &flowHandler{native: h.native, mtu: int(h.config.Mtu), policy: h.policy}
 	stack, err := stun.NewGo(stun.StackOptions{
 		Context: ctx, Tun: device, TunOptions: options, Handler: flows,
 		Logger: options.Logger, UDPTimeout: time.Minute, ICMPTimeout: 10 * time.Second,
@@ -161,6 +163,7 @@ func (*Handler) Process(context.Context, xnet.Network, stat.Connection, routing.
 
 type flowHandler struct {
 	native *tun.Handler
+	policy HostPolicy
 	mtu    int
 	mu     sync.Mutex
 	closed bool
@@ -178,7 +181,10 @@ func (h *flowHandler) stop() {
 	h.mu.Unlock()
 }
 
-func (*flowHandler) JudgeFlow(protocol uint8, _, destination netip.AddrPort, _ []byte) stun.FlowVerdict {
+func (h *flowHandler) JudgeFlow(protocol uint8, _, destination netip.AddrPort, _ []byte) stun.FlowVerdict {
+	if h.policy.IPv4Only && destination.Addr().Is6() && destination.Port() != 53 {
+		return stun.FlowVerdict{Action: stun.ActionReject}
+	}
 	if (protocol == 6 || protocol == 17) && destination.Port() != 0 {
 		return stun.FlowVerdict{Action: stun.ActionAccept}
 	}
