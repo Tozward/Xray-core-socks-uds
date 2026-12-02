@@ -97,3 +97,26 @@ API, prefer it after these regressions and the Mac DNS-before-family contract
 pass. This is an adapter API, not a patch to upstream stack/protocol algorithms.
 The separate Darwin DNS raw-constructor/worker ownership proposal has its own
 sing-box ledger under the Mac host project and must be updated independently.
+
+## 2026-12-02 — Android native dependency refresh
+
+The Android update integrates the AndroidLibXrayLite-declared core baseline
+`676eaf66f8f0` (v26.11.9), not the later moving upstream main `919d0ae8`.
+XR-COMPAT-001 remains necessary: upstream at this baseline retains the original
+incomplete-record classification. Protocol-ready directional handoff, testpre,
+RawUplink, and zero-default host admission remain intact. Sing is explicitly
+replaced with `d8f209d2544f6d50d3fbfc51bc188d6469768e3c`, based on official
+`f1dd9d4`; its separate ledger records the transplant and GSO capability fix.
+
+Local final-module verification passes the seven-package native race suite,
+scoped vet, and ordinary/native CLI builds. An Android arm64 standalone Linux
+kernel test binary built with the same production tree and local exact Sing
+source passed three repetitions in a private network namespace: actual native
+FD/raw transfer, download EOF/upload independence, Vision raw handoff, UDP443
+rejection feedback, bounded fragmented TLS domain routing, real Vision/REALITY
+and testpre first-small-request controls. The optional latency study was not
+requested and skipped; these checks do not establish battery or WAN performance.
+The ordinary Android application was not replaced by these isolated tests.
+Final hosted CI, APK source/pin/signature checks and Android app-level lifecycle
+and DNS acceptance remain required before formal publication. Mac installed
+binaries, running session and dependency adoption are unchanged.
