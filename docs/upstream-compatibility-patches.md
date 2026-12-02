@@ -120,3 +120,10 @@ The ordinary Android application was not replaced by these isolated tests.
 Final hosted CI, APK source/pin/signature checks and Android app-level lifecycle
 and DNS acceptance remain required before formal publication. Mac installed
 binaries, running session and dependency adoption are unchanged.
+
+The final Sing pin is `0b08edba31ccb46e7751283104fcab2b7e2c550b`.
+It restores upstream MemoryIO software TCP segmentation when offload capability
+is revoked after frame selection. The separate ledger and deterministic real
+MemoryIO regression document the exact one-line correction; the producer still
+prevents plain TUN local jumbo from acquiring GSO metadata. Android native Linux
+capabilities are not dynamically revoked by this API. No Mac adoption is implied.
