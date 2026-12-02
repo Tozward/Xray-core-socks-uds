@@ -131,8 +131,10 @@ func startDarwinStreamStack(t *testing.T, parent context.Context, forwarder *str
 			t.Fatal("reserved stream test subnet is already owned by another interface")
 		}
 	}
-	options := stun.Options{MTU: 9000, DNSMode: stun.DNSModeDisabled, EXP_ExternalConfiguration: true,
-		Logger: logger.NOP(), Inet4Address: []netip.Prefix{netip.PrefixFrom(local, 30)}}
+	options := stun.Options{
+		MTU: 9000, DNSMode: stun.DNSModeDisabled, EXP_ExternalConfiguration: true,
+		Logger: logger.NOP(), Inet4Address: []netip.Prefix{netip.PrefixFrom(local, 30)},
+	}
 	for unit := 420; unit < 440; unit++ {
 		options.Name = fmt.Sprintf("utun%d", unit)
 		if _, err := net.InterfaceByName(options.Name); err != nil {
@@ -194,9 +196,11 @@ func startDarwinStreamStack(t *testing.T, parent context.Context, forwarder *str
 }
 
 func darwinStreamStackOptions(ctx context.Context, device stun.Tun, options stun.Options, handler stun.Handler) stun.StackOptions {
-	return stun.StackOptions{Context: ctx, Tun: device, TunOptions: options,
+	return stun.StackOptions{
+		Context: ctx, Tun: device, TunOptions: options,
 		Handler: handler, Logger: options.Logger, UDPTimeout: time.Minute, ICMPTimeout: 10 * time.Second,
-		UDPMapping: stun.NATMappingAddressAndPortDependent, TCPLocalJumbo: true}
+		UDPMapping: stun.NATMappingAddressAndPortDependent, TCPLocalJumbo: true,
+	}
 }
 
 // Construct/start/close the exact fixture options without a privileged device.

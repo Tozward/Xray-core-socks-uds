@@ -23,10 +23,14 @@ func TestHostFamilyAdmission(t *testing.T) {
 			address  string
 			accept   bool
 		}{
-			{6, "192.0.2.1:443", true}, {17, "192.0.2.1:443", true},
-			{6, "[2001:db8::1]:443", !ipv4Only}, {17, "[2001:db8::1]:443", !ipv4Only},
-			{6, "[2001:db8::53]:53", true}, {17, "[2001:db8::53]:53", true},
-			{1, "192.0.2.1:53", false}, {58, "[2001:db8::1]:53", false},
+			{6, "192.0.2.1:443", true},
+			{17, "192.0.2.1:443", true},
+			{6, "[2001:db8::1]:443", !ipv4Only},
+			{17, "[2001:db8::1]:443", !ipv4Only},
+			{6, "[2001:db8::53]:53", true},
+			{17, "[2001:db8::53]:53", true},
+			{1, "192.0.2.1:53", false},
+			{58, "[2001:db8::1]:53", false},
 		} {
 			verdict := h.JudgeFlow(item.protocol, netip.AddrPort{}, netip.MustParseAddrPort(item.address), nil)
 			if (verdict.Action == stun.ActionAccept) != item.accept {
