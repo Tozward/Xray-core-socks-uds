@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -168,7 +169,21 @@ func newClosePreconnectFixture(t *testing.T, inboundFirst, udp bool) *closePreco
 	config := memoryCoreConfig(nil)
 	config.Outbound = nil
 	if !inboundFirst {
-		config.App[1], config.App[2] = config.App[2], config.App[1]
+		inboundType := serial.GetMessageType(&proxyman.InboundConfig{})
+		outboundType := serial.GetMessageType(&proxyman.OutboundConfig{})
+		inboundIndex, outboundIndex := -1, -1
+		for i, app := range config.App {
+			switch app.Type {
+			case inboundType:
+				inboundIndex = i
+			case outboundType:
+				outboundIndex = i
+			}
+		}
+		if inboundIndex < 0 || outboundIndex < 0 {
+			t.Fatal("fixture is missing an inbound or outbound manager")
+		}
+		config.App[inboundIndex], config.App[outboundIndex] = config.App[outboundIndex], config.App[inboundIndex]
 	}
 	instance, native := memoryCore(t, config, session.SniffingRequest{})
 	processor, err := core.CreateObject(instance, &vlessout.Config{Vnext: &protocol.ServerEndpoint{

@@ -128,6 +128,67 @@ func TestFakeDnsHolderCreateMappingAndRollOver(t *testing.T) {
 	}
 }
 
+func TestFakeDNSHolderConcurrentLifecycle(t *testing.T) {
+	holder, err := NewFakeDNSHolderConfigOnly(&FakeDnsPool{IpPool: dns.FakeIPv4Pool, LruSize: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const domain = "lifecycle.example.test"
+	ip := net.ParseAddress("198.18.0.1")
+	assertUnavailable := func() {
+		t.Helper()
+		assert.False(t, holder.IsIPInIPPool(ip))
+		assert.Empty(t, holder.GetDomainFromFakeDNS(ip))
+		assert.Nil(t, holder.GetFakeIPForDomain(domain))
+		assert.Nil(t, holder.GetFakeIPForDomain3(domain, true, false))
+	}
+	assertUnavailable()
+
+	var group errgroup.Group
+	begin := make(chan struct{})
+	group.Go(func() error {
+		<-begin
+		for range 100 {
+			if err := holder.Start(); err != nil {
+				return err
+			}
+			if err := holder.Close(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	for range 2 {
+		group.Go(func() error {
+			<-begin
+			for range 100 {
+				holder.IsIPInIPPool(ip)
+				for _, address := range holder.GetFakeIPForDomain(domain) {
+					holder.GetDomainFromFakeDNS(address)
+				}
+				holder.GetFakeIPForDomain3(domain, true, false)
+				holder.GetDomainFromFakeDNS(ip)
+			}
+			return nil
+		})
+	}
+	close(begin)
+	if err := group.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	assertUnavailable()
+
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	addresses := holder.GetFakeIPForDomain3(domain, true, false)
+	if !assert.Len(t, addresses, 1) {
+		return
+	}
+	assert.True(t, holder.IsIPInIPPool(addresses[0]))
+	assert.Equal(t, domain, holder.GetDomainFromFakeDNS(addresses[0]))
+}
+
 func TestFakeDNSMulti(t *testing.T) {
 	fakeMulti, err := NewFakeDNSHolderMulti(
 		&FakeDnsPoolMulti{

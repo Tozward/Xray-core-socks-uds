@@ -73,6 +73,33 @@ existing stock-preconnect controls. Existing adapter, cache, ownership and
 native IO race tests remain enabled. This boundary does not certify upstream
 Vision filter state as race-free and does not introduce a production workaround.
 
+## XR-COMPAT-002 — FakeDNS pool lifecycle synchronization
+
+- User authorized this upstream compatibility patch on 2026-12-02.
+  Production scope is `app/dns/fakedns/fake.go` in both default and native builds.
+- At startup, a UDP flow can query the pool while `Holder.Start` publishes the
+  IP range and LRU, or before either is ready. The privileged Ubuntu run
+  [46880002192](https://github.com/Tozward/Xray-core-socks-uds/actions/runs/46880002192/job/143456214792)
+  reported this race in the Direct UDP splice and UDP/443 rejection regressions.
+  During shutdown, a packet callback or dispatcher lookup may outlive feature
+  closure. Lookups must tolerate the cleared pool and return no match or mapping.
+- A holder lock protects setup, teardown, membership, forward allocation and
+  reverse lookup. Start publishes the range and LRU together after validation.
+  Close clears both under the same lock. Lookups before Start and after Close
+  return empty results. Active pools keep the existing LRU and family selection.
+  `HolderMulti` continues delegating to those holders.
+- The Sing TUN adapter captures each inbound's FakeDNS sniffing opt-in before
+  detaching its context. The memory fixture uses the JSON builder's FakeDNS-first
+  order and the preconnect fixture swaps manager configs by protobuf type.
+- Regression coverage includes `TestFakeDNSHolderConcurrentLifecycle` under
+  `-race`, `TestNativeFakeDNSRequiresInboundSniffing`, the privileged UDP/443 and
+  Direct UDP splice regressions, and the existing FakeDNS mapping/LRU tests.
+- Retire the upstream hunk when an upstream revision provides synchronized
+  pool publication and teardown, safe inactive lookups and equivalent active
+  mapping behavior. Verify the lifecycle race and privileged UDP regressions
+  on that revision, record its SHA and remove the superseded hunk. The inbound
+  sniffing gate and fixture order are integration changes evaluated separately.
+
 ## NATIVE-HOST-001 — host-owned address-family admission
 
 The optional Sing native integration exposes `ContextWithHostPolicy` with a

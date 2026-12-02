@@ -69,6 +69,7 @@ func installNativeUDPTestOutbound(t testing.TB, instance *core.Instance, tag str
 func memoryCoreConfig(rules []*router.RoutingRule) *core.Config {
 	config := &core.Config{
 		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{{IpPool: "198.18.0.0/15", LruSize: 64}}}),
 			serial.ToTypedMessage(&dispatcher.Config{}),
 			serial.ToTypedMessage(&proxyman.InboundConfig{}),
 			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
@@ -77,7 +78,6 @@ func memoryCoreConfig(rules []*router.RoutingRule) *core.Config {
 				Stats: &policy.SystemPolicy_Stats{InboundUplink: true, InboundDownlink: true, OutboundUplink: true, OutboundDownlink: true},
 			}}),
 			serial.ToTypedMessage(&router.Config{Rule: rules}),
-			serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{{IpPool: "198.18.0.0/15", LruSize: 64}}}),
 		},
 	}
 	for _, tag := range []string{"default", "first", "second", "fake"} {
@@ -509,6 +509,34 @@ func TestNativeTCPPreservesClientAddressForRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertCounter(t, instance, "outbound>>>first>>>traffic>>>uplink", 6)
+}
+
+func TestNativeFakeDNSRequiresInboundSniffing(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		protocol string
+		want     bool
+	}{
+		{name: "sniffing_disabled", protocol: "fakedns"},
+		{name: "other_protocol", enabled: true, protocol: "tls"},
+		{name: "fakedns", enabled: true, protocol: "fakedns", want: true},
+		{name: "fakedns_and_others", enabled: true, protocol: "fakedns+others", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instance, handler := memoryCore(t, memoryCoreConfig(nil), session.SniffingRequest{
+				Enabled: tc.enabled, OverrideDestinationForProtocol: []string{tc.protocol},
+			})
+			memoryPeer(t, handler)
+			var want dnsfeature.FakeDNSEngine
+			if tc.want {
+				want = instance.GetFeature((*dnsfeature.FakeDNSEngine)(nil)).(dnsfeature.FakeDNSEngine)
+			}
+			if got := handler.run.flows.fakeDNS; got != want {
+				t.Fatalf("flow FakeDNS engine = %T, want %T", got, want)
+			}
+		})
+	}
 }
 
 func TestNativeFakeDNSUsesXraySniffingAndRestoresReplyAddress(t *testing.T) {

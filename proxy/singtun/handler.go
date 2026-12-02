@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,13 +31,14 @@ const Enabled = true
 // Handler owns the optional stack and device. The existing TUN connection
 // handler owns Xray session metadata, policy, statistics and dispatch semantics.
 type Handler struct {
-	ctx    context.Context
-	config *Config
-	native *tun.Handler
-	policy HostPolicy
-	mu     sync.Mutex
-	run    *stackSession
-	closed bool
+	ctx            context.Context
+	config         *Config
+	native         *tun.Handler
+	policy         HostPolicy
+	fakeDNSEnabled bool
+	mu             sync.Mutex
+	run            *stackSession
+	closed         bool
 }
 
 type stackSession struct {
@@ -54,10 +56,19 @@ func NewHandler(ctx context.Context, config *Config) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	var fakeDNSEnabled bool
+	if content := session.ContentFromContext(ctx); content != nil && content.SniffingRequest.Enabled {
+		for _, protocol := range content.SniffingRequest.OverrideDestinationForProtocol {
+			if strings.HasPrefix(protocol, "fakedns") {
+				fakeDNSEnabled = true
+				break
+			}
+		}
+	}
 	policy, _ := ctx.Value(hostPolicyKey{}).(HostPolicy)
 	return &Handler{
 		ctx: core.ToBackgroundDetachedContext(ctx), config: config,
-		native: object.(*tun.Handler), policy: policy,
+		native: object.(*tun.Handler), policy: policy, fakeDNSEnabled: fakeDNSEnabled,
 	}, nil
 }
 
@@ -108,8 +119,10 @@ func (h *Handler) options() stun.Options {
 // uses this same path in tests; it introduces no production forwarding shim.
 func (h *Handler) startDevice(device stun.Tun, options stun.Options) (*stackSession, error) {
 	ctx, cancel := context.WithCancel(h.ctx)
-	fakeDNS, _ := core.MustFromContext(ctx).GetFeature((*dns.FakeDNSEngine)(nil)).(dns.FakeDNSEngine)
-	flows := &flowHandler{native: h.native, mtu: int(h.config.Mtu), policy: h.policy, fakeDNS: fakeDNS}
+	flows := &flowHandler{native: h.native, mtu: int(h.config.Mtu), policy: h.policy}
+	if h.fakeDNSEnabled {
+		flows.fakeDNS, _ = core.MustFromContext(ctx).GetFeature((*dns.FakeDNSEngine)(nil)).(dns.FakeDNSEngine)
+	}
 	stack, err := stun.NewGo(stun.StackOptions{
 		Context: ctx, Tun: device, TunOptions: options, Handler: flows,
 		Logger: options.Logger, UDPTimeout: time.Minute, ICMPTimeout: 10 * time.Second,
