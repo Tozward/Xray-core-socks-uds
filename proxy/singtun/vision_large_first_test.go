@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -106,6 +107,15 @@ func visionLargeFirstExchange(t *testing.T, raw net.Conn, fixture *visionFixture
 		}
 	}
 	transfer(size, 0x41)
+
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" && runtime.GOOS != "darwin" {
+		transfer(64<<10, 0x42)
+		if attempts, rawBytes := probe.uploadAttempts.Load(), probe.rawUpload.Load(); attempts != 0 || rawBytes != 0 {
+			t.Fatalf("expected ordinary Vision upload fallback, got %d handoff attempts and %d raw bytes", attempts, rawBytes)
+		}
+		return
+	}
+
 	// The first payload must itself allow the uploader to publish command-2
 	// readiness. A second bulk write then proves the handoff carries data.
 	// Download is independently verified by TestNativeKernelVisionRawHandoff.
