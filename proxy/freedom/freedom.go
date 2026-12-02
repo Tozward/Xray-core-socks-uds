@@ -414,6 +414,20 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}, plcy.Timeouts.ConnectionIdle)
 
+	if destination.Network == net.Network_UDP && h.canSplicePackets(defaultRule, len(outbounds)) {
+		spliceCtx := ctx
+		if newCtx != nil {
+			spliceCtx = newCtx
+		}
+		if handled, err := h.splicePackets(spliceCtx, link, conn, UDPOverride, destination, outGateway, timer, plcy.Timeouts.ConnectionIdle); handled {
+			timer.SetTimeout(0)
+			if err != nil {
+				return errors.New("connection ends").Base(err)
+			}
+			return nil
+		}
+	}
+
 	requestDone := func() error {
 		defer timer.SetTimeout(plcy.Timeouts.DownlinkOnly)
 

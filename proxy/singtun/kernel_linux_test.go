@@ -21,6 +21,7 @@ import (
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"golang.org/x/sys/unix"
 )
@@ -104,9 +105,14 @@ func kernelCore(t testing.TB, config *core.Config, name string, ip4, ip6 netip.A
 
 func kernelCoreMTU(t testing.TB, config *core.Config, name string, ip4, ip6 netip.Addr, mtu int) *core.Instance {
 	t.Helper()
+	return kernelCoreWithSniffing(t, config, name, ip4, ip6, mtu, nil)
+}
+
+func kernelCoreWithSniffing(t testing.TB, config *core.Config, name string, ip4, ip6 netip.Addr, mtu int, sniffing *proxyman.SniffingConfig) *core.Instance {
+	t.Helper()
 	config.Inbound = []*core.InboundHandlerConfig{{
 		Tag:              integrationTag,
-		ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{}),
+		ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{SniffingSettings: sniffing}),
 		ProxySettings: serial.ToTypedMessage(&Config{
 			Name: name, Mtu: uint32(mtu),
 			Address: []string{netip.PrefixFrom(ip4, 30).String(), netip.PrefixFrom(ip6, 126).String()}, UserLevel: 7,
@@ -227,8 +233,11 @@ func TestNativeKernelDownloadEOFDoesNotCloseUpload(t *testing.T) {
 func TestNativeKernelVisionRawHandoff(t *testing.T) {
 	_, name, ip4, ip6 := kernelDevice(t)
 	fixture := visionCoreConfig(t)
-	instance := kernelCore(t, fixture.Config, name, ip4, ip6)
+	instance, handler := memoryCore(t, fixture.Config, session.SniffingRequest{})
+	forwarder := &visionHandoffProbe{flowHandler: &flowHandler{native: handler.native, mtu: 1500}}
+	benchmarkKernelStack(t, name, ip4, ip6, 1500, handler.config, handler.ctx, forwarder, forwarder.flowHandler)
 	for _, ip := range []netip.Addr{ip4, ip6} {
+		beforeUpload, beforeDownload := forwarder.rawUpload.Load(), forwarder.rawDownload.Load()
 		raw := kernelDial(t, ip, int(fixture.Target.Port()))
 		conn := tls.Client(raw, fixture.ClientTLS.Clone())
 		if err := conn.Handshake(); err != nil {
@@ -246,7 +255,11 @@ func TestNativeKernelVisionRawHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		assertNativeHandoff(t)
+		up := forwarder.rawUpload.Load() - beforeUpload
+		down := forwarder.rawDownload.Load() - beforeDownload
+		if up == 0 || down == 0 {
+			t.Fatalf("Vision %s native handoff bytes: upload=%d download=%d", ip, up, down)
+		}
 		if err := conn.CloseWrite(); err != nil {
 			t.Fatal(err)
 		}
@@ -260,4 +273,18 @@ func TestNativeKernelVisionRawHandoff(t *testing.T) {
 		_ = conn.Close()
 	}
 	assertCounter(t, instance, "outbound>>>"+visionOutboundTag+">>>traffic>>>downlink", 1)
+}
+
+func TestNativeKernelVisionLargeFirstWrite(t *testing.T) {
+	for _, size := range []int{16 << 10, 128 << 10} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			_, name, ip4, ip6 := kernelDevice(t)
+			fixture := visionCoreConfig(t)
+			_, handler := memoryCore(t, fixture.Config, session.SniffingRequest{})
+			forwarder := &visionHandoffProbe{flowHandler: &flowHandler{native: handler.native, mtu: 1500}}
+			benchmarkKernelStack(t, name, ip4, ip6, 1500, handler.config, handler.ctx, forwarder, forwarder.flowHandler)
+			raw := kernelDial(t, ip4, int(fixture.Target.Port()))
+			visionLargeFirstExchange(t, raw, fixture, forwarder, size)
+		})
+	}
 }

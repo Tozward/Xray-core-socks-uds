@@ -4,6 +4,7 @@ package singtun
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -16,12 +17,74 @@ import (
 	"testing"
 	"time"
 
+	stun "github.com/sagernet/sing-tun"
 	sbuf "github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	statsfeature "github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/transport"
 )
+
+func TestPacketSplicePreflightPreservesCachedPackets(t *testing.T) {
+	target := netip.MustParseAddrPort("192.0.2.1:53")
+	for _, reason := range []string{"target mismatch", "outbound error"} {
+		t.Run(reason, func(t *testing.T) {
+			conn := &packetConn{
+				PacketConn:  new(stun.UDPNatConn),
+				destination: xnet.UDPDestination(xnet.IPAddress(target.Addr().AsSlice()), xnet.Port(target.Port())),
+			}
+			cached := buf.MultiBuffer{buf.FromBytes([]byte("sniffed packet"))}
+			defer func() { buf.ReleaseMulti(cached) }()
+			options := buf.RawPacketOptions{
+				Socket:      new(net.UDPConn),
+				Destination: target,
+				DrainCached: func() error {
+					cached = buf.ReleaseMulti(cached)
+					t.Error("preflight rejection drained the cache")
+					return nil
+				},
+			}
+			if reason == "target mismatch" {
+				options.Destination = netip.MustParseAddrPort("192.0.2.2:53")
+			} else {
+				conn.outboundError = errors.New("outbound rejected")
+			}
+			if attached, err := conn.SplicePackets(context.Background(), options); attached || err != nil {
+				t.Fatalf("expected ordinary fallback, got (%v, %v)", attached, err)
+			}
+			if len(cached) != 1 || string(cached[0].Bytes()) != "sniffed packet" {
+				t.Fatal("ordinary fallback lost its sniffed packet")
+			}
+		})
+	}
+}
+
+func TestPacketSpliceDrainErrorRunsOutsideWriteLock(t *testing.T) {
+	target := netip.MustParseAddrPort("192.0.2.1:53")
+	conn := &packetConn{
+		PacketConn:  new(stun.UDPNatConn),
+		destination: xnet.UDPDestination(xnet.IPAddress(target.Addr().AsSlice()), xnet.Port(target.Port())),
+	}
+	want := errors.New("cached packet write failed")
+	handled, err := conn.SplicePackets(context.Background(), buf.RawPacketOptions{
+		Socket:      new(net.UDPConn),
+		Destination: target,
+		DrainCached: func() error {
+			if !conn.writeMu.TryLock() {
+				t.Error("cache drain ran with the write lock held")
+			} else {
+				conn.writeMu.Unlock()
+			}
+			return want
+		},
+	})
+	if !handled || !errors.Is(err, want) {
+		t.Fatalf("cache write failure: got (%v, %v)", handled, err)
+	}
+}
 
 type nativePacketRead struct {
 	buffer      *sbuf.Buffer
@@ -86,6 +149,32 @@ func (c *nativePacketBatchTestConn) WritePacketBatch(packets []*sbuf.Buffer, des
 		return c.onBatch(packets, destinations)
 	}
 	return nil
+}
+
+type nativePacketTestBatch struct {
+	buffers      []*sbuf.Buffer
+	destinations []M.Socksaddr
+	err          error
+}
+
+type nativePacketBatchReadTestConn struct {
+	*nativePacketTestConn
+	batches     []nativePacketTestBatch
+	batchReads  int
+	unsupported bool
+}
+
+func (c *nativePacketBatchReadTestConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+	return c, !c.unsupported
+}
+
+func (c *nativePacketBatchReadTestConn) WaitReadPackets() ([]*sbuf.Buffer, []M.Socksaddr, error) {
+	if c.batchReads == len(c.batches) {
+		return nil, nil, io.EOF
+	}
+	batch := c.batches[c.batchReads]
+	c.batchReads++
+	return batch.buffers, batch.destinations, batch.err
 }
 
 func packetAddress(value string) M.Socksaddr {
@@ -204,12 +293,221 @@ func TestPacketReadConsumesEmptyDatagrams(t *testing.T) {
 	}
 }
 
+func TestPacketReadBatchCopiesPayloadAndOwnsEachDestination(t *testing.T) {
+	first := packetAddress("203.0.113.21:443")
+	second := packetAddress("203.0.113.22:9443")
+	borrowed := []byte("first")
+	large := bytes.Repeat([]byte{0xac}, buf.Size+1)
+	onlyEmpty := managedNativePacket(t, nil)
+	empty := managedNativePacket(t, nil)
+	owned := managedNativePacket(t, large)
+	base := &nativePacketBatchReadTestConn{
+		nativePacketTestConn: &nativePacketTestConn{},
+		batches: []nativePacketTestBatch{
+			{buffers: []*sbuf.Buffer{onlyEmpty}, destinations: []M.Socksaddr{first}},
+			{buffers: []*sbuf.Buffer{sbuf.As(borrowed), empty, owned}, destinations: []M.Socksaddr{first, first, second}},
+		},
+	}
+	adapter := newPacketTestAdapter(t, base, false)
+	if !base.initialized || base.readOptions != (N.ReadWaitOptions{BatchSize: 32}) {
+		t.Fatalf("batch waiter was not requested with BatchSize 32: %+v", base.readOptions)
+	}
+	packets, err := adapter.ReadMultiBuffer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.ReleaseMulti(packets)
+	if len(packets) != 2 || base.batchReads != 2 || base.readIndex != 0 {
+		t.Fatalf("wanted two datagrams from the second batch, got %d (batch reads %d, single reads %d)", len(packets), base.batchReads, base.readIndex)
+	}
+	if onlyEmpty.Cap() != 0 || empty.Cap() != 0 || owned.Cap() != 0 {
+		t.Fatal("native receive buffers survived batch conversion")
+	}
+	borrowed[0] = 'X'
+	if string(packets[0].Bytes()) != "first" || !bytes.Equal(packets[1].Bytes(), large) {
+		t.Fatal("batch conversion retained native payload storage or truncated a datagram")
+	}
+	want1, want2 := toDestination(first, xnet.Network_UDP), toDestination(second, xnet.Network_UDP)
+	if *packets[0].UDP != want1 || *packets[1].UDP != want2 {
+		t.Fatalf("unexpected packet destinations: %v and %v", packets[0].UDP, packets[1].UDP)
+	}
+	packets[0].UDP.Address = xnet.DomainAddress("routed.test")
+	if *packets[1].UDP != want2 || adapter.destination.Address == packets[0].UDP.Address {
+		t.Fatal("rewriting one packet changed another packet or the flow destination")
+	}
+	if _, err := adapter.ReadMultiBuffer(); !errors.Is(err, io.EOF) {
+		t.Fatalf("read after the last batch: %v", err)
+	}
+}
+
+func TestPacketReadBatchFallsBackWhenDeclined(t *testing.T) {
+	destination := packetAddress("203.0.113.21:443")
+	base := &nativePacketBatchReadTestConn{
+		nativePacketTestConn: &nativePacketTestConn{incoming: []nativePacketRead{{buffer: managedNativePacket(t, []byte("single")), destination: destination}}},
+		unsupported:          true,
+	}
+	adapter := newPacketTestAdapter(t, base, false)
+	packets, err := adapter.ReadMultiBuffer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.ReleaseMulti(packets)
+	if !base.initialized || base.readOptions != (N.ReadWaitOptions{}) || base.readIndex != 1 || base.batchReads != 0 || len(packets) != 1 || string(packets[0].Bytes()) != "single" {
+		t.Fatalf("fallback did not deliver one datagram: %v", packets)
+	}
+}
+
+func TestPacketReadBatchReleasesFailedOrInvalidBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "read error", err: io.ErrUnexpectedEOF},
+		{name: "missing destination"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			packet := managedNativePacket(t, []byte("aborted"))
+			base := &nativePacketBatchReadTestConn{
+				nativePacketTestConn: &nativePacketTestConn{},
+				batches:              []nativePacketTestBatch{{buffers: []*sbuf.Buffer{packet}, err: tc.err}},
+			}
+			adapter := newPacketTestAdapter(t, base, false)
+			packets, err := adapter.ReadMultiBuffer()
+			defer buf.ReleaseMulti(packets)
+			if err == nil || (tc.err != nil && !errors.Is(err, tc.err)) || len(packets) != 0 || packet.Cap() != 0 {
+				t.Fatalf("failed batch: packets=%v err=%v native capacity=%d", packets, err, packet.Cap())
+			}
+		})
+	}
+}
+
+func TestPacketWriteUsesFullNativeBatchSize(t *testing.T) {
+	var sizes []int
+	native := &nativePacketBatchTestConn{
+		nativePacketTestConn: &nativePacketTestConn{},
+		onBatch: func(packets []*sbuf.Buffer, destinations []M.Socksaddr) error {
+			sizes = append(sizes, len(packets))
+			if len(packets) != len(destinations) {
+				t.Error("native batch size and destination count disagree")
+			}
+			return nil
+		},
+	}
+	adapter := newPacketTestAdapter(t, native, false)
+	packets := make(buf.MultiBuffer, 33)
+	for i := range packets {
+		packets[i] = xrayPacket(t, []byte{byte(i)})
+	}
+	if err := adapter.WriteMultiBuffer(packets); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(sizes, []int{32, 1}) {
+		t.Fatalf("native write batches: %v, want [32 1]", sizes)
+	}
+}
+
 func TestPacketAdapterRequiresReadWaiter(t *testing.T) {
 	// Hiding optional methods models an unsupported native packet connection.
 	conn := struct{ N.PacketConn }{&nativePacketTestConn{}}
 	adapter, err := newPacketConn(conn, packetAddress("10.0.0.2:24001"), packetAddress("203.0.113.1:443"), 1500)
 	if err == nil || adapter != nil {
 		t.Fatal("connection without packet waiter was accepted")
+	}
+}
+
+func TestPacketWriteStatsPreservesNativeBatch(t *testing.T) {
+	wantError := errors.New("test native write failure")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "success"},
+		{name: "failure", err: wantError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := memoryCoreConfig(nil)
+			config.Outbound = nil
+			instance, handler := memoryCore(t, config, session.SniffingRequest{})
+			var total int64
+			packets := make(buf.MultiBuffer, 16)
+			for i := range packets {
+				packets[i] = xrayPacket(t, bytes.Repeat([]byte{byte(i + 1)}, 24+i))
+				total += int64(packets[i].Len())
+			}
+			owned := append(buf.MultiBuffer(nil), packets...)
+			defer buf.ReleaseMulti(packets)
+			calls := 0
+			native := &nativePacketBatchTestConn{
+				nativePacketTestConn: &nativePacketTestConn{},
+				onBatch: func(batch []*sbuf.Buffer, _ []M.Socksaddr) error {
+					calls++
+					if len(batch) != 16 {
+						t.Errorf("native batch got %d packets, want 16", len(batch))
+					}
+					return tc.err
+				},
+			}
+			adapter := newPacketTestAdapter(t, native, false)
+			var gotErr error
+			installNativeUDPTestOutbound(t, instance, "batch", func(_ context.Context, link *transport.Link) {
+				if err := link.Writer.WriteMultiBuffer(nil); err != nil {
+					t.Errorf("empty write: %v", err)
+				}
+				gotErr = link.Writer.WriteMultiBuffer(packets)
+			})
+			// Exercise the real Handler, which wraps the adapter in its private
+			// UDP stats writer when the inbound-downlink counter is enabled.
+			handler.native.HandleConnectionContext(context.Background(), adapter, adapter.destination)
+			if !errors.Is(gotErr, tc.err) || calls != 1 {
+				t.Fatalf("write got %v and %d native batch calls, want %v and one call", gotErr, calls, tc.err)
+			}
+			for i, packet := range owned {
+				if packet.Cap() != 0 {
+					t.Errorf("write retained Xray packet %d", i)
+				}
+			}
+			if tc.err != nil {
+				total = 0
+			}
+			counter := instance.GetFeature(statsfeature.ManagerType()).(statsfeature.Manager).GetCounter("inbound>>>" + integrationTag + ">>>traffic>>>downlink")
+			if counter == nil {
+				t.Fatal("inbound downlink statistics are not enabled")
+			}
+			if got := counter.Value(); got != total {
+				t.Errorf("downlink bytes = %d, want %d", got, total)
+			}
+		})
+	}
+}
+
+func TestPacketWriteKeepsFlowFamilyAndSameFamilyReplyAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name, cross, same string
+		ipv6              bool
+	}{
+		{name: "IPv4", cross: "[2001:db8::29]:9443", same: "203.0.113.29:9443"},
+		{name: "IPv6", cross: "203.0.113.29:9443", same: "[2001:db8::29]:9443", ipv6: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []M.Socksaddr
+			base := &nativePacketTestConn{onWrite: func(_ *sbuf.Buffer, source M.Socksaddr) error {
+				got = append(got, source)
+				return nil
+			}}
+			adapter := newPacketTestAdapter(t, base, tc.ipv6)
+			for _, source := range []string{tc.cross, tc.same} {
+				packet := xrayPacket(t, []byte("reply"))
+				target := toDestination(packetAddress(source), xnet.Network_UDP)
+				packet.UDP = &target
+				if err := adapter.WriteMultiBuffer(buf.MultiBuffer{packet}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := []M.Socksaddr{packetAddress(adapter.LocalAddr().String()), packetAddress(tc.same)}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("reply sources: got %v, want %v", got, want)
+			}
+		})
 	}
 }
 
@@ -357,7 +655,7 @@ func TestPacketWriteFailureReleasesAllBuffers(t *testing.T) {
 			}
 			adapter := newPacketTestAdapter(t, conn, false)
 			var originals []*buf.Buffer
-			for range 35 {
+			for range 2*packetBatchSize + 3 {
 				originals = append(originals, xrayPacket(t, bytes.Repeat([]byte{0x46}, 2000)))
 			}
 			mb := append(buf.MultiBuffer(nil), originals...)
@@ -374,7 +672,7 @@ func TestPacketWriteFailureReleasesAllBuffers(t *testing.T) {
 					t.Fatal("failed write retained an owned native buffer")
 				}
 			}
-			if batching && (calls != 2 || len(nativePackets) != 32) {
+			if batching && (calls != 2 || len(nativePackets) != 2*packetBatchSize) {
 				t.Fatalf("native failure did not stop later batches: calls=%d packets=%d", calls, len(nativePackets))
 			}
 		})

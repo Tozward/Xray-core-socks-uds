@@ -127,3 +127,96 @@ is revoked after frame selection. The separate ledger and deterministic real
 MemoryIO regression document the exact one-line correction; the producer still
 prevents plain TUN local jumbo from acquiring GSO metadata. Android native Linux
 capabilities are not dynamically revoked by this API. No Mac adoption is implied.
+## Native data plane Phase 1 — UDP replies and raw upload fallback
+
+Inbound UDP statistics account for one successful whole-buffer write instead
+of splitting the batch. A failed write leaves the counter unchanged. Native
+UDP replies retain the original synthetic address and port for FakeDNS
+flows. A cross-family source on other flows falls back to the original
+destination, while a valid same-family source retains full-cone behavior.
+The FakeDNS check uses the configured engine before destination override.
+The freedom single-IP fallback remains unchanged.
+
+The raw uploader stops polling once the final socket type is incompatible
+or the native device cannot hand off sockets. An unready protocol, a
+sniffing cache, and a pending timed read can still clear and allow handoff.
+The Vision uplink suppresses the outer close notification once, when the
+final direct-padding write succeeds, without changing download readiness.
+Regressions exercise the real UDP stats wrapper and native packet adapter,
+reply tuples after non-route-only FakeDNS override, raw fallback and retry.
+
+Phase 0 was skipped because the existing short-run fixture has no concurrent
+pprof and per-flow telemetry. No evidence establishes duplicate polling as
+the no-jumbo bottleneck. The 128 KiB batching limit remains in use and the
+conditional full-duplex freedom TCP handoff remains deferred.
+
+## Native data plane Phase 2 — packet batches and vector reads
+
+The Sing UDP adapter uses a 32-packet native read waiter when available.
+Fallback remains packet-based. The adapter releases all original buffers
+and gives each copied packet independent endpoint metadata. Native writes
+use the same 32-packet limit.
+
+Freedom can hand a standard UDP socket to the existing Sing packet splice
+API through the native TUN link. It keeps the single-outbound, socket type,
+Noises, PROXY protocol, and final Block rule gates. Sniffed packets drain
+through the regular outbound packet writer after native preflight succeeds
+and before transfer. A pending
+sniff read keeps the regular path. Native progress updates the activity timer
+and the existing traffic counters for forwarded batches. Cancellation and
+the NAT idle timer release the socket through the stack's completion callback.
+
+The TCP adapter exposes up to four pooled 8 KiB buffers in one vector read
+and releases unused buffers immediately. The legacy plain net.Conn benchmark
+adapter still uses its existing read path. Native Vision uplink tracks TLS
+record boundaries across reads and publishes raw readiness after the complete
+record and its command-2 padding are written. The existing tunnel and protocol
+gates still decide socket eligibility. The vector-only control reproduced
+missing command-2 with both 16 KiB and 128 KiB first application writes.
+
+## Native data plane Phase 3 — isolated Android candidate
+
+Android migrated the saved `sing` key to `SING_NATIVE` after removing the
+retired SOCKS bridge and its JNI controller. The combined AAR still carries
+one Go runtime per ABI through the Xray binding. The candidate AAR was built
+with the local Xray and Sing sources.
+
+The six-round MTU 1500 comparison used 192 samples, including the no-jumbo
+arm. Native Direct UDP reached 10.02 CPU s/GiB versus 9.95 for stock sing-box
+1.15 alpha.16, with 0.219% versus zero median loss. Native Vision upload
+measured 4.85 CPU s/GiB with local jumbo enabled. The no-jumbo Direct TCP
+download remains behind the same-run stock control. The optional counter
+build is reserved for diagnostics and was absent from the timed comparison.
+
+## 2026-12-02 — Direct UDP receive queue and TCP batch decision
+
+In two isolated Android runs, 1,074 and 1,310 missing Direct UDP replies
+matched the outbound UDP socket's kernel receive drops and the namespace's
+`Udp.RcvbufErrors` packet for packet. TUN and userspace send-drop counters
+stayed at zero. The native handoff now requests 8 MiB receive and send
+queue limits from the UDP socket after preflight and cached packet drain,
+matching stock sing-box's requested size. These are best-effort requests.
+Linux applies its own limits and allocates queue memory as packets arrive.
+
+In the two 8-second, 25 kpps preflight runs, both socket limits took
+effect at 16 MiB and the Xray outbound socket recorded zero drops in both
+runs. Xray lost 0 of 182,875 packets in round one. In round two, it lost
+7,669 of 172,900 packets: 5,086 were accounted for by the test TUN's TX
+drop counter and 2,583 by the test client's receive socket. Stock sing-box
+also recorded end-to-end loss in round two.
+
+After 75 seconds with the screen off, Stage 1 repeated the matched
+test in private mount and network namespaces. Xray received all 189,425
+and 188,350 packets at 23.678 and 23.544 kpps. Stock sing-box received
+all 190,775 and 191,675 packets at 23.847 and 23.959 kpps. Each run
+measured 0.000% loss. Both Xray sockets had 16 MiB effective receive and
+send limits. The Xray socket, TUN RX/TX, and userspace drop counters and
+`Udp.RcvbufErrors` deltas were all zero. The two-round Stage 1 gate passed.
+
+Retain Sing ST-PERF-002 at 128 KiB. On the MTU 1500 handset with Jumbo
+disabled, 128 KiB delivered 150.3 and 179.2 MB/s versus 104.2 and
+133.8 MB/s at 64 KiB. The smaller batch was 25%–31% slower relative to
+128 KiB. Both sizes recorded zero TCP retransmissions and zero TUN data
+frame drops. In the 128 KiB profile, `runtime.netpoll` accounted for
+1.43% of cumulative CPU samples. The conditional Phase 2.4 Direct TCP
+full-duplex splice is out of scope for this release.

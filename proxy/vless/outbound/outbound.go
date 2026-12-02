@@ -319,6 +319,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 		// default: serverWriter := bufferWriter
 		serverWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, true, ctx, conn, ob)
+		vision, _ := serverWriter.(*proxy.VisionWriter)
+		if vision != nil && nativeUplink {
+			vision.TrackNativeUplinkRecords(clientReader)
+		}
 		if request.Command == protocol.RequestCommandMux && request.Port == 666 {
 			serverWriter = xudp.NewPacketWriter(serverWriter, target, xudp.GetGlobalID(ctx))
 		}
@@ -358,7 +362,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 		}
 		var err error
-		if vision, ok := serverWriter.(*proxy.VisionWriter); ok && nativeUplink {
+		if vision != nil && nativeUplink {
 			err = proxy.CopyRawUplink(ctx, clientReader, serverWriter, timer, vision.RawUplinkTarget)
 		} else {
 			err = buf.Copy(clientReader, serverWriter, buf.UpdateActivity(timer))

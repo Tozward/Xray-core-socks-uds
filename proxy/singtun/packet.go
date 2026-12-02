@@ -20,15 +20,19 @@ import (
 	"github.com/xtls/xray-core/common/session"
 )
 
+const packetBatchSize = 32 // Matches the sing-tun packet engine's batch size.
+
 // packetConn adapts packet ownership and addressing, without a socket or pipe.
 // Xray may retain a Reader's buffers, so borrowed native receive buffers must
 // be copied once before being released to sing-tun's independent allocator.
 type packetConn struct {
 	N.PacketConn
 	waiter      N.PacketReadWaiter
+	batchRead   N.PacketBatchReadWaiter
 	batch       N.PacketBatchWriter
 	source      xnet.Destination
 	destination xnet.Destination
+	fakeIP      bool // Downlink keeps the original address and port for FakeDNS flows.
 	headroom    int
 	maxBorrowed int
 	writeMu     sync.Mutex
@@ -44,18 +48,30 @@ type packetConn struct {
 }
 
 func newPacketConn(conn N.PacketConn, source, destination M.Socksaddr, mtu int) (*packetConn, error) {
-	waiter, ok := conn.(N.PacketReadWaiter)
-	if !ok {
-		return nil, errors.New("sing-tun: packet read waiter is unavailable")
+	var batchRead N.PacketBatchReadWaiter
+	if creator, ok := conn.(N.PacketBatchReadWaitCreator); ok {
+		if reader, supported := creator.CreatePacketBatchReadWaiter(); supported {
+			batchRead = reader
+		}
 	}
-	waiter.InitializeReadWaiter(N.ReadWaitOptions{})
+	var waiter N.PacketReadWaiter
+	if batchRead != nil {
+		batchRead.InitializeReadWaiter(N.ReadWaitOptions{BatchSize: packetBatchSize})
+	} else {
+		var ok bool
+		waiter, ok = conn.(N.PacketReadWaiter)
+		if !ok {
+			return nil, errors.New("sing-tun: packet read waiter is unavailable")
+		}
+		waiter.InitializeReadWaiter(N.ReadWaitOptions{})
+	}
 	batch, _ := bufio.CreatePacketBatchWriter(conn)
 	ipHeader := 40
 	if source.IsIPv4() {
 		ipHeader = 20
 	}
 	return &packetConn{
-		PacketConn: conn, waiter: waiter, batch: batch,
+		PacketConn: conn, waiter: waiter, batchRead: batchRead, batch: batch,
 		source:      toDestination(source, xnet.Network_UDP),
 		destination: toDestination(destination, xnet.Network_UDP),
 		headroom:    N.CalculateFrontHeadroom(conn), maxBorrowed: mtu - ipHeader - 8,
@@ -63,30 +79,66 @@ func newPacketConn(conn N.PacketConn, source, destination M.Socksaddr, mtu int) 
 }
 
 func (c *packetConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if c.batchRead != nil {
+		return c.readPacketBatch()
+	}
 	for {
 		packet, destination, err := c.waiter.WaitReadPacket()
 		if err != nil {
+			packet.Release()
 			return nil, err
 		}
-		if packet.IsEmpty() {
-			// Existing Xray copy paths do not carry zero-length UDP datagrams.
-			packet.Release()
-			continue
+		if payload := copyNativePacket(packet, destination); payload != nil {
+			return buf.MultiBuffer{payload}, nil
 		}
-		var payload *buf.Buffer
-		if packet.Len() <= buf.Size {
-			payload = buf.New()
-		} else {
-			payload = buf.NewWithSize(int32(packet.Len()))
-		}
-		_, _ = payload.Write(packet.Bytes())
-		packet.Release()
-		// EndpointOverrideReader may rewrite this value. Never let it alias the
-		// connection's original destination or another packet's metadata.
-		target := toDestination(destination, xnet.Network_UDP)
-		payload.UDP = &target
-		return buf.MultiBuffer{payload}, nil
 	}
+}
+
+func (c *packetConn) readPacketBatch() (buf.MultiBuffer, error) {
+	for {
+		packets, destinations, err := c.batchRead.WaitReadPackets()
+		if err != nil {
+			sbuf.ReleaseMulti(packets)
+			return nil, err
+		}
+		if len(packets) != len(destinations) || len(packets) > packetBatchSize {
+			sbuf.ReleaseMulti(packets)
+			return nil, errors.New("sing-tun: invalid packet read batch")
+		}
+		var result buf.MultiBuffer
+		for index, packet := range packets {
+			if payload := copyNativePacket(packet, destinations[index]); payload != nil {
+				if result == nil {
+					result = make(buf.MultiBuffer, 0, len(packets))
+				}
+				result = append(result, payload)
+			}
+		}
+		if len(result) != 0 {
+			return result, nil
+		}
+	}
+}
+
+func copyNativePacket(packet *sbuf.Buffer, destination M.Socksaddr) *buf.Buffer {
+	if packet == nil || packet.IsEmpty() {
+		// Existing Xray copy paths do not carry zero-length UDP datagrams.
+		packet.Release()
+		return nil
+	}
+	var payload *buf.Buffer
+	if packet.Len() <= buf.Size {
+		payload = buf.New()
+	} else {
+		payload = buf.NewWithSize(int32(packet.Len()))
+	}
+	_, _ = payload.Write(packet.Bytes())
+	packet.Release()
+	// EndpointOverrideReader may rewrite this value. Never let it alias the
+	// connection's original destination or another packet's metadata.
+	target := toDestination(destination, xnet.Network_UDP)
+	payload.UDP = &target
+	return payload
 }
 
 func (c *packetConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -106,13 +158,13 @@ func (c *packetConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		}
 	}
 	for len(mb) > 0 {
-		count := min(len(mb), 16)
+		count := min(len(mb), packetBatchSize)
 		var err error
 		if count == 1 {
 			err = c.writePackets(mb[:1], c.writePacket[:], c.writeDestination[:])
 		} else {
-			var packets [16]*sbuf.Buffer
-			var destinations [16]M.Socksaddr
+			var packets [packetBatchSize]*sbuf.Buffer
+			var destinations [packetBatchSize]M.Socksaddr
 			err = c.writePackets(mb[:count], packets[:count], destinations[:count])
 		}
 		if err != nil {
@@ -165,9 +217,13 @@ func (c *packetConn) writePackets(mb buf.MultiBuffer, packets []*sbuf.Buffer, de
 		clear(packets)
 		clear(destinations)
 	}()
+	family := c.destination.Address.Family()
 	for index, payload := range mb {
 		destination := c.destination
-		if payload.UDP != nil && payload.UDP.Address != nil && payload.UDP.Address.Family().IsIP() {
+		// A reply on a FakeDNS flow must use its original synthetic tuple. For
+		// other flows retain full-cone replies only when the IP family fits the
+		// native flow; its packet writer cannot encode a cross-family reply.
+		if !c.fakeIP && payload.UDP != nil && payload.UDP.Address != nil && payload.UDP.Address.Family() == family {
 			destination = *payload.UDP
 		}
 		destinations[index] = M.SocksaddrFrom(M.AddrFromIP(destination.Address.IP()).Unmap(), uint16(destination.Port))

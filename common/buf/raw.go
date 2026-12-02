@@ -3,7 +3,65 @@ package buf
 import (
 	"context"
 	"net"
+	"net/netip"
+	"time"
 )
+
+// RawPacketSplicer is an optional bidirectional handoff for a packet link.
+// If it declines, the caller still owns the socket and may use ordinary IO.
+type RawPacketSplicer interface {
+	SplicePackets(context.Context, RawPacketOptions) (bool, error)
+}
+
+type RawPacketOptions struct {
+	Socket      *net.UDPConn
+	Destination netip.AddrPort
+	Redirect    bool
+	Rewritten   bool
+	Timeout     time.Duration
+	Uplink      func(int64)
+	Downlink    func(int64)
+	// DrainCached forwards the sniffed prefix after preflight succeeds.
+	DrainCached func() error
+}
+
+type RawPacketSource struct {
+	Splicer     RawPacketSplicer
+	Rewritten   bool
+	Count       func(int64)
+	DrainCached func(Writer) error
+}
+
+type RawPacketReader interface {
+	PacketSpliceSource() RawPacketSource
+}
+
+type RawPacketSink struct {
+	Splicer RawPacketSplicer
+	Count   func(int64)
+}
+
+type RawPacketWriter interface {
+	PacketSpliceSink() RawPacketSink
+}
+
+func (r *TimeoutWrapperReader) PacketSpliceSource() RawPacketSource {
+	reader, ok := r.Reader.(RawPacketReader)
+	if !ok || r.done != nil {
+		return RawPacketSource{}
+	}
+	source := reader.PacketSpliceSource()
+	if r.Counter != nil && source.Splicer != nil {
+		count := source.Count
+		source.Count = func(n int64) {
+			r.Counter.Add(n)
+			if count != nil {
+				count(n)
+			}
+		}
+	}
+	return source
+}
 
 // RawReaderFrom is an optional native stream handoff after protocol framing
 // and cached bytes have been consumed. A false result guarantees no bytes or

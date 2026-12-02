@@ -19,6 +19,7 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -107,7 +108,8 @@ func (h *Handler) options() stun.Options {
 // uses this same path in tests; it introduces no production forwarding shim.
 func (h *Handler) startDevice(device stun.Tun, options stun.Options) (*stackSession, error) {
 	ctx, cancel := context.WithCancel(h.ctx)
-	flows := &flowHandler{native: h.native, mtu: int(h.config.Mtu), policy: h.policy}
+	fakeDNS, _ := core.MustFromContext(ctx).GetFeature((*dns.FakeDNSEngine)(nil)).(dns.FakeDNSEngine)
+	flows := &flowHandler{native: h.native, mtu: int(h.config.Mtu), policy: h.policy, fakeDNS: fakeDNS}
 	stack, err := stun.NewGo(stun.StackOptions{
 		Context: ctx, Tun: device, TunOptions: options, Handler: flows,
 		Logger: options.Logger, UDPTimeout: time.Minute, ICMPTimeout: 10 * time.Second,
@@ -162,11 +164,12 @@ func (*Handler) Process(context.Context, xnet.Network, stat.Connection, routing.
 }
 
 type flowHandler struct {
-	native *tun.Handler
-	policy HostPolicy
-	mtu    int
-	mu     sync.Mutex
-	closed bool
+	native  *tun.Handler
+	policy  HostPolicy
+	mtu     int
+	fakeDNS dns.FakeDNSEngine
+	mu      sync.Mutex
+	closed  bool
 }
 
 func (h *flowHandler) begin() bool {
@@ -230,6 +233,13 @@ func (h *flowHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketCo
 	}
 	packetConn, err := newPacketConn(conn, source, destination, h.mtu)
 	if err == nil {
+		// Classify the original target before dispatch can replace it with a
+		// domain. Only addresses owned by the configured FakeDNS engine are fixed.
+		if engine, ok := h.fakeDNS.(dns.FakeDNSEngineRev0); ok {
+			packetConn.fakeIP = engine.IsIPInIPPool(packetConn.destination.Address)
+		} else if h.fakeDNS != nil {
+			packetConn.fakeIP = h.fakeDNS.GetDomainFromFakeDNS(packetConn.destination.Address) != ""
+		}
 		packetConn.errorContext = ctx
 		ctx = session.TrackedConnectionError(ctx, packetConn)
 		h.native.HandleConnectionContext(ctx, packetConn, packetConn.destination)

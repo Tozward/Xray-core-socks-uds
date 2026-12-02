@@ -1,5 +1,5 @@
-github.com/Tozward/sing-tun v0.9.7-0.20261202030015-0b08edba31cc h1:L7xCOL/j1Z6zWUw1xCa5u7gH3Ur0eQSFOYGT3IjIqjk=
-github.com/Tozward/sing-tun v0.9.7-0.20261202030015-0b08edba31cc/go.mod h1:4zbFh2PyjeJikVCvcjdOC+wL71Jg6Kw+z5OKrLRdfOk=
+github.com/Tozward/sing-tun v0.9.7-0.20261202120456-f1dea304c212 h1:3yQcfNN/Z15U58SvE4kPFvVHTdyUj27pQfMo2WFXJkc=
+github.com/Tozward/sing-tun v0.9.7-0.20261202120456-f1dea304c212/go.mod h1:4zbFh2PyjeJikVCvcjdOC+wL71Jg6Kw+z5OKrLRdfOk=
 github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e h1:5mgtR5gwIgBKMiGI1QdXldZZ+SNor06Nbu1wCBulQBg=
 github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e/go.mod h1:x7qxEvX6MCVtDuBKHj3E+88+BtrbEMuAL5qGUKItjW8=
 github.com/bufbuild/protocompile v0.14.1 h1:iA73zAf/fyljNjQKwYzUHD6AD4R8KMasmwa/FBatYVw=

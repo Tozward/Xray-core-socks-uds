@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -286,6 +287,106 @@ func TestNativeRawUplinkPreservesWriteMasks(t *testing.T) {
 
 type rawUplinkUnknownConn struct{ net.Conn }
 
+func TestNativeRawUplinkLatchesPermanentlyUnsupportedSocket(t *testing.T) {
+	target, peer := net.Pipe()
+	defer target.Close()
+	defer peer.Close()
+	const batches = 100
+	payload := bytes.Repeat([]byte{0x42}, batches*buf.Size)
+	source := &rawUplinkTestSource{Reader: bytes.NewReader(payload), accept: true}
+	var probes int
+	reader := &rawUplinkReader{
+		Reader: buf.NewReader(source), stream: source, readBatch: true,
+		ready: func() net.Conn { probes++; return target },
+	}
+	var copied int
+	for i := 0; i < batches; i++ {
+		mb, err := reader.ReadMultiBuffer()
+		copied += int(mb.Len())
+		buf.ReleaseMulti(mb)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if probes != 1 || source.calls != 0 || copied != len(payload) {
+		t.Fatalf("probes=%d native calls=%d copied=%d want=%d", probes, source.calls, copied, len(payload))
+	}
+}
+
+type rawUplinkUnsupportedDevice struct{ *rawUplinkTestSource }
+
+func (*rawUplinkUnsupportedDevice) SupportsDirectionalSplice() bool { return false }
+
+func TestNativeRawUplinkUnsupportedDeviceSkipsProbe(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x56}, 3*buf.Size)
+	source := &rawUplinkUnsupportedDevice{&rawUplinkTestSource{Reader: bytes.NewReader(payload), accept: true}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Conn: source, CanSpliceCopy: 1})
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{}})
+	timer := signal.CancelAfterInactivity(ctx, cancel, time.Second)
+	defer timer.SetTimeout(0)
+	var output bytes.Buffer
+	var probes int
+	err := CopyRawUplink(ctx, buf.NewReader(source), buf.NewWriter(&output), timer, func() net.Conn {
+		probes++
+		return nil
+	})
+	if err != nil || probes != 0 || source.calls != 0 || !bytes.Equal(output.Bytes(), payload) {
+		t.Fatalf("fallback: err=%v probes=%d native calls=%d copied=%d", err, probes, source.calls, output.Len())
+	}
+}
+
+type rawUplinkPendingSource struct {
+	release <-chan struct{}
+	calls   int
+}
+
+func (s *rawUplinkPendingSource) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	<-s.release
+	b := buf.New()
+	_, _ = b.Write([]byte("buffered prefix"))
+	return buf.MultiBuffer{b}, nil
+}
+
+func (s *rawUplinkPendingSource) WriteToRaw(context.Context, net.Conn, func(int64)) (int64, bool, error) {
+	s.calls++
+	return 0, true, io.EOF
+}
+
+func TestNativeRawUplinkRetriesAfterPendingTimedRead(t *testing.T) {
+	socket, _ := rawUplinkTCPPair(t)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	source := &rawUplinkPendingSource{release: release}
+	wrapper := &buf.TimeoutWrapperReader{Reader: source}
+	if _, err := wrapper.ReadMultiBufferTimeout(0); err != buf.ErrReadTimeout {
+		t.Fatalf("pending read: %v", err)
+	}
+	reader := &rawUplinkReader{
+		Reader: wrapper, stream: wrapper, readBatch: true, ctx: context.Background(),
+		ready: func() net.Conn { unblock(); return socket },
+	}
+	mb, err := reader.ReadMultiBuffer()
+	defer buf.ReleaseMulti(mb)
+	if err != nil || mb.Len() != int32(len("buffered prefix")) || source.calls != 0 {
+		t.Fatalf("pending bytes not drained: err=%v length=%d raw calls=%d", err, mb.Len(), source.calls)
+	}
+	if mb, err := reader.ReadMultiBuffer(); err != io.EOF || !mb.IsEmpty() || source.calls != 1 {
+		buf.ReleaseMulti(mb)
+		t.Fatalf("handoff not retried: err=%v raw calls=%d", err, source.calls)
+	}
+}
+
+type rawUplinkCloseNotifyTarget struct {
+	rawTestTarget
+	suppressed int
+}
+
+func (c *rawUplinkCloseNotifyTarget) SuppressCloseNotify() { c.suppressed++ }
+
 func TestNativeRawUplinkSocketEligibility(t *testing.T) {
 	socket, _ := rawUplinkTCPPair(t)
 	tlsSocket := &tls.Conn{Conn: gotls.Client(socket, &gotls.Config{})}
@@ -317,7 +418,7 @@ func TestVisionUplinkReadyOnlyAfterSuccessfulFinalPadding(t *testing.T) {
 	for _, fails := range []bool{false, true} {
 		traffic := NewTrafficState(make([]byte, 16))
 		traffic.IsTLS, traffic.EnableXtls, traffic.NumberOfPacketToFilter = true, true, 0
-		target := &rawTestTarget{}
+		target := &rawUplinkCloseNotifyTarget{}
 		writer := &rawUplinkTestWriter{Writer: target, afterWrite: func() {}}
 		if fails {
 			writer.fail = errors.New("padding write failed")
@@ -330,11 +431,23 @@ func TestVisionUplinkReadyOnlyAfterSuccessfulFinalPadding(t *testing.T) {
 		_, _ = packet.Write([]byte{0x17, 3, 3, 0, 1, 0x41})
 		err := vision.WriteMultiBuffer(buf.MultiBuffer{packet})
 		if fails {
-			if err == nil || vision.RawUplinkTarget() != nil {
+			if err == nil || vision.RawUplinkTarget() != nil || target.suppressed != 0 {
 				t.Fatal("failed final padding published readiness")
 			}
 		} else if err != nil || vision.RawUplinkTarget() != target {
 			t.Fatalf("successful final padding did not publish readiness: %v", err)
+		} else {
+			for range 10 {
+				if vision.RawUplinkTarget() != target {
+					t.Fatal("raw readiness was not retained")
+				}
+			}
+			if err := vision.WriteMultiBuffer(nil); err != nil {
+				t.Fatal(err)
+			}
+			if target.suppressed != 1 {
+				t.Fatalf("outer close_notify suppressed %d times, want 1", target.suppressed)
+			}
 		}
 	}
 }

@@ -24,6 +24,33 @@ type tcpConn struct {
 func (c *tcpConn) LocalAddr() net.Addr  { return c.destination }
 func (c *tcpConn) RemoteAddr() net.Addr { return c.source }
 
+// ReadMultiBuffer lets a single native read fill up to 32 KiB of Xray-owned
+// storage. ReadVector may return a partial batch when only some data is ready.
+func (c *tcpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	var owned [4]*buf.Buffer
+	var vector [len(owned)][]byte
+	for i := range owned {
+		owned[i] = buf.New()
+		vector[i] = owned[i].Extend(buf.Size)
+	}
+	n, err := c.GoConn.ReadVector(vector[:])
+	used := 0
+	for n > 0 {
+		size := min(n, buf.Size)
+		owned[used].Resize(0, int32(size))
+		n -= size
+		used++
+	}
+	for i := used; i < len(owned); i++ {
+		owned[i].Release()
+		owned[i] = nil
+	}
+	if used == 0 {
+		return nil, err
+	}
+	return owned[:used], err
+}
+
 func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	defer buf.ReleaseMulti(mb)
 	var storage [32][]byte

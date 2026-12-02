@@ -302,6 +302,7 @@ type VisionWriter struct {
 	writeOnceUserUUID  []byte
 	directWriteCounter stats.Counter
 	uplinkRaw          bool
+	uplinkRecords      visionUplinkRecords
 
 	testseed []uint32
 }
@@ -322,6 +323,12 @@ func NewVisionWriter(writer buf.Writer, trafficState *TrafficState, isUplink boo
 		ob:                ob,
 		testseed:          testseed,
 	}
+}
+
+// TrackNativeUplinkRecords allows command 2 after a complete inner TLS record
+// that spans multiple reads. Call before writing the initial Vision payload.
+func (w *VisionWriter) TrackNativeUplinkRecords(reader buf.Reader) {
+	w.uplinkRecords.enabled = w.isUplink && nativeRawUplinkInbound(w.ctx, reader) != nil && rawUplinkSocket(w.conn)
 }
 
 func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -345,7 +352,9 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			// 	w.ob.CanSpliceCopy = 1
 			// }
 		}
-		SuppressOuterCloseNotify(w.conn)
+		if !w.uplinkRaw {
+			SuppressOuterCloseNotify(w.conn)
+		}
 		rawConn, _, writerCounter := UnwrapRawConn(w.conn)
 		w.Writer = buf.NewWriter(rawConn)
 		w.directWriteCounter = writerCounter
@@ -363,7 +372,9 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		if len(mb) == 1 && mb[0] == nil {
 			mb[0] = XtlsPadding(nil, CommandPaddingContinue, &w.writeOnceUserUUID, true, w.ctx, w.testseed) // we do a long padding to hide vless header
 		} else {
-			isComplete := IsCompleteRecord(mb)
+			recordEnd := w.uplinkRecords.enabled && !mb.IsEmpty() && w.uplinkRecords.endsApplicationRecord(mb)
+			nativePaddingEnd := recordEnd && w.trafficState.IsTLS && w.trafficState.EnableXtls
+			isComplete := (!w.uplinkRecords.enabled || !w.trafficState.EnableXtls || nativePaddingEnd) && IsCompleteRecord(mb)
 			mb = ReshapeMultiBuffer(w.ctx, mb)
 			longPadding := w.trafficState.IsTLS
 			for i, b := range mb {
@@ -388,6 +399,10 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 					break
 				}
 				var command byte = CommandPaddingContinue
+				if nativePaddingEnd && i == len(mb)-1 {
+					*isPadding = false
+					*switchToDirectCopy = true
+				}
 				if i == len(mb)-1 && !*isPadding {
 					command = CommandPaddingEnd
 					if w.trafficState.EnableXtls {
@@ -401,9 +416,10 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
 		return err
 	}
-	if w.isUplink && *switchToDirectCopy {
+	if w.isUplink && *switchToDirectCopy && !w.uplinkRaw {
 		// The final command-2 padding is now committed. Only this writer's
 		// goroutine observes the sticky state; download readiness is separate.
+		SuppressOuterCloseNotify(w.conn)
 		w.uplinkRaw = true
 	}
 	if spliceReadyInbound != nil && spliceReadyInbound.CanSpliceCopy == 2 {
@@ -420,7 +436,6 @@ func (w *VisionWriter) RawUplinkTarget() net.Conn {
 	if !w.isUplink || !w.uplinkRaw {
 		return nil
 	}
-	SuppressOuterCloseNotify(w.conn)
 	return w.conn
 }
 

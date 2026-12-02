@@ -5,6 +5,8 @@ package singtun
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -32,13 +34,37 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	dnsfeature "github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
 	statsfeature "github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy/freedom"
+	"github.com/xtls/xray-core/transport"
 	_ "github.com/xtls/xray-core/transport/internet/tagged/taggedimpl"
 	_ "github.com/xtls/xray-core/transport/internet/tcp"
 )
 
 const integrationTag = "sing-native-test"
+
+type nativeUDPTestOutbound struct {
+	tag      string
+	dispatch func(context.Context, *transport.Link)
+}
+
+func (o *nativeUDPTestOutbound) Tag() string                        { return o.tag }
+func (*nativeUDPTestOutbound) Start() error                         { return nil }
+func (*nativeUDPTestOutbound) Close() error                         { return nil }
+func (*nativeUDPTestOutbound) SenderSettings() *serial.TypedMessage { return nil }
+func (*nativeUDPTestOutbound) ProxySettings() *serial.TypedMessage  { return nil }
+func (o *nativeUDPTestOutbound) Dispatch(ctx context.Context, link *transport.Link) {
+	o.dispatch(ctx, link)
+}
+
+func installNativeUDPTestOutbound(t testing.TB, instance *core.Instance, tag string, dispatch func(context.Context, *transport.Link)) {
+	t.Helper()
+	manager := instance.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if err := manager.AddHandler(context.Background(), &nativeUDPTestOutbound{tag: tag, dispatch: dispatch}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func memoryCoreConfig(rules []*router.RoutingRule) *core.Config {
 	config := &core.Config{
@@ -336,6 +362,129 @@ func TestNativeUDPDestinationsHaveIndependentRoutingDecisions(t *testing.T) {
 	assertCounter(t, instance, "outbound>>>second>>>traffic>>>uplink", 1)
 }
 
+func TestNativeUDPBatchedConcurrentDestinationsKeepRoutingIsolated(t *testing.T) {
+	targets := []struct {
+		address netip.AddrPort
+		tag     string
+	}{
+		{netip.MustParseAddrPort("192.0.2.10:45301"), "batch-first"},
+		{netip.MustParseAddrPort("192.0.2.11:45302"), "batch-second"},
+	}
+	const packetsPerTarget = 16
+	var rules []*router.RoutingRule
+	for _, target := range targets {
+		rules = append(rules, &router.RoutingRule{
+			TargetTag: &router.RoutingRule_Tag{Tag: target.tag}, InboundTag: []string{integrationTag},
+			PortList: &xnet.PortList{Range: []*xnet.PortRange{{From: uint32(target.address.Port()), To: uint32(target.address.Port())}}},
+		})
+	}
+	instance, handler := memoryCore(t, memoryCoreConfig(rules), session.SniffingRequest{})
+	ready := make(chan string, len(targets))
+	results := make(chan error, len(targets))
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	for _, target := range targets {
+		installNativeUDPTestOutbound(t, instance, target.tag, func(ctx context.Context, link *transport.Link) {
+			outbounds := session.OutboundsFromContext(ctx)
+			want := xnet.UDPDestination(xnet.IPAddress(target.address.Addr().AsSlice()), xnet.Port(target.address.Port()))
+			if len(outbounds) != 1 || outbounds[0].Target != want || outbounds[0].Tag != target.tag {
+				results <- fmt.Errorf("%s received a flow for the wrong target", target.tag)
+				return
+			}
+			ready <- target.tag
+			// Wait for both dispatches and for the sender to finish queueing the
+			// two traffic bursts before letting the outbounds read their flows.
+			select {
+			case <-release:
+			case <-ctx.Done():
+				results <- ctx.Err()
+				return
+			}
+			for read := 0; read < packetsPerTarget; {
+				packets, err := link.Reader.ReadMultiBuffer()
+				if err != nil {
+					buf.ReleaseMulti(packets)
+					results <- err
+					return
+				}
+				for _, packet := range packets {
+					expected := fmt.Sprintf("%s-%02d", target.tag, read)
+					if packet.UDP == nil || *packet.UDP != want || string(packet.Bytes()) != expected {
+						buf.ReleaseMulti(packets)
+						results <- fmt.Errorf("%s read a packet from the wrong flow or out of order at %d", target.tag, read)
+						return
+					}
+					read++
+				}
+				if err := link.Writer.WriteMultiBuffer(packets); err != nil {
+					results <- err
+					return
+				}
+			}
+			results <- nil
+		})
+	}
+	client := memoryPeer(t, handler)
+	udp, err := client.ListenUDP(netip.MustParseAddrPort("10.10.14.1:33337"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	_ = udp.SetDeadline(time.Now().Add(5 * time.Second))
+	for i := range packetsPerTarget {
+		for _, target := range targets {
+			if _, err := udp.WriteToUDPAddrPort([]byte(fmt.Sprintf("%s-%02d", target.tag, i)), target.address); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	armed := make(map[string]bool, len(targets))
+	for range targets {
+		select {
+		case tag := <-ready:
+			if armed[tag] {
+				t.Fatalf("outbound %s received more than one concurrent flow", tag)
+			}
+			armed[tag] = true
+		case err := <-results:
+			t.Fatalf("outbound ended before both flows were routed: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the two targets did not get independent outbound dispatches")
+		}
+	}
+	unblock()
+	want := make(map[string]netip.AddrPort, len(targets)*packetsPerTarget)
+	for _, target := range targets {
+		for i := range packetsPerTarget {
+			want[fmt.Sprintf("%s-%02d", target.tag, i)] = target.address
+		}
+	}
+	data := make([]byte, 64)
+	for len(want) != 0 {
+		n, reply, err := udp.ReadFromUDPAddrPort(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := string(data[:n])
+		if want[payload] != reply {
+			t.Fatalf("reply %q came from %v, want %v", payload, reply, want[payload])
+		}
+		delete(want, payload)
+	}
+	for range targets {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("an outbound did not finish the test burst")
+		}
+	}
+}
+
 func TestNativeTCPPreservesClientAddressForRouting(t *testing.T) {
 	rule := &router.RoutingRule{
 		TargetTag: &router.RoutingRule_Tag{Tag: "first"}, InboundTag: []string{integrationTag},
@@ -396,4 +545,72 @@ func TestNativeFakeDNSUsesXraySniffingAndRestoresReplyAddress(t *testing.T) {
 		t.Fatalf("FakeDNS reply: source=%v, want=%v, payload=%q, err=%v", source, destination, actual[:n], err)
 	}
 	assertCounter(t, instance, "outbound>>>fake>>>traffic>>>uplink", 1)
+}
+
+func TestNativeFakeDNSNonRouteOnlyPinsOriginalReplyTuple(t *testing.T) {
+	const domain = "native-pinned.test"
+	const tag = "fake-reply"
+	rule := &router.RoutingRule{TargetTag: &router.RoutingRule_Tag{Tag: tag}, Domain: []*geodata.DomainRule{
+		{Value: &geodata.DomainRule_Custom{Custom: &geodata.Domain{Type: geodata.Domain_Full, Value: domain}}},
+	}}
+	instance, handler := memoryCore(t, memoryCoreConfig([]*router.RoutingRule{rule}), session.SniffingRequest{
+		Enabled: true, MetadataOnly: true, RouteOnly: false, OverrideDestinationForProtocol: []string{"fakedns"},
+	})
+	addresses := instance.GetFeature((*dnsfeature.FakeDNSEngine)(nil)).(dnsfeature.FakeDNSEngine).GetFakeIPForDomain(domain)
+	if len(addresses) != 1 {
+		t.Fatalf("fake mapping: %v", addresses)
+	}
+	fakeIP, ok := netip.AddrFromSlice(addresses[0].IP())
+	if !ok || !fakeIP.Unmap().Is4() {
+		t.Fatalf("invalid fake mapping: %v", addresses)
+	}
+	original := netip.AddrPortFrom(fakeIP.Unmap(), 443)
+	sent := make(chan error, 1)
+	installNativeUDPTestOutbound(t, instance, tag, func(ctx context.Context, link *transport.Link) {
+		out := session.OutboundsFromContext(ctx)
+		if len(out) != 1 || out[0].Target.Address != xnet.DomainAddress(domain) {
+			sent <- errors.New("FakeDNS did not replace the dispatch target with the mapped domain")
+			return
+		}
+		request, err := link.Reader.ReadMultiBuffer()
+		buf.ReleaseMulti(request)
+		if err != nil {
+			sent <- err
+			return
+		}
+		var replies buf.MultiBuffer
+		for _, source := range []string{"203.0.113.10:9443", "203.0.113.11:9444", "[2001:db8::12]:9445"} {
+			packet := buf.New()
+			_, _ = packet.WriteString(source)
+			tuple := toDestination(packetAddress(source), xnet.Network_UDP)
+			packet.UDP = &tuple
+			replies = append(replies, packet)
+		}
+		sent <- link.Writer.WriteMultiBuffer(replies)
+	})
+	client := memoryPeer(t, handler)
+	udp, err := client.ListenUDP(netip.MustParseAddrPort("10.10.14.1:33336"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	_ = udp.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := udp.WriteToUDPAddrPort([]byte("request"), original); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("mapped outbound did not receive and reply to the packet")
+	}
+	actual := make([]byte, 100)
+	for _, want := range []string{"203.0.113.10:9443", "203.0.113.11:9444", "[2001:db8::12]:9445"} {
+		n, source, err := udp.ReadFromUDPAddrPort(actual)
+		if err != nil || string(actual[:n]) != want || source != original {
+			t.Fatalf("reply %q got %q from %v (want %v), err=%v", want, actual[:n], source, original, err)
+		}
+	}
 }

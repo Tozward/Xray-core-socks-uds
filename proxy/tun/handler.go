@@ -42,17 +42,33 @@ type tunUDPStatsWriter struct {
 	counter stats.Counter
 }
 
-func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	for len(mb) > 0 {
-		remaining, packet := buf.SplitFirst(mb)
-		packetSize := packet.Len()
-		if err := w.writer.WriteMultiBuffer(buf.MultiBuffer{packet}); err != nil {
-			buf.ReleaseMulti(remaining)
-			return err
-		}
-		w.counter.Add(int64(packetSize))
-		mb = remaining
+func (w *tunUDPStatsWriter) PacketSpliceSink() buf.RawPacketSink {
+	writer, ok := w.writer.(buf.RawPacketWriter)
+	if !ok {
+		return buf.RawPacketSink{}
 	}
+	sink := writer.PacketSpliceSink()
+	if sink.Splicer != nil {
+		count := sink.Count
+		sink.Count = func(n int64) {
+			w.counter.Add(n)
+			if count != nil {
+				count(n)
+			}
+		}
+	}
+	return sink
+}
+
+func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	if len(mb) == 0 {
+		return nil
+	}
+	size := mb.Len()
+	if err := w.writer.WriteMultiBuffer(mb); err != nil {
+		return err
+	}
+	w.counter.Add(int64(size))
 	return nil
 }
 

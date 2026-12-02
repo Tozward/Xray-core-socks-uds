@@ -71,6 +71,31 @@ func (r *cachedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	return r.reader.ReadMultiBuffer()
 }
 
+func (r *cachedReader) PacketSpliceSource() buf.RawPacketSource {
+	reader, ok := r.reader.(buf.RawPacketReader)
+	if !ok {
+		return buf.RawPacketSource{}
+	}
+	source := reader.PacketSpliceSource()
+	if source.Splicer != nil {
+		drain := source.DrainCached
+		source.DrainCached = func(writer buf.Writer) error {
+			// The sniff read already counted these packets on the inbound link.
+			// Use the normal outbound writer to preserve rewriting and its count.
+			if cached := r.readInternal(); cached != nil {
+				if err := writer.WriteMultiBuffer(cached); err != nil {
+					return err
+				}
+			}
+			if drain != nil {
+				return drain(writer)
+			}
+			return nil
+		}
+	}
+	return source
+}
+
 func (r *cachedReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
 	mb := r.readInternal()
 	if mb != nil {
