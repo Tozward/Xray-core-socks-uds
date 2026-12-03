@@ -29,6 +29,16 @@ type packetSpliceSocket struct{ *net.UDPConn }
 func (s packetSpliceSocket) Attach(io.Closer) (io.Closer, bool) { return s.UDPConn, true }
 func (packetSpliceSocket) Detach()                              {}
 
+// Try smaller socket buffers on systems with a lower kernel limit. Buffer
+// sizing is best-effort and must not prevent the packet handoff.
+func setPacketSocketBuffer(set func(int) error) {
+	for size := 8 << 20; size >= 1<<20; size >>= 1 {
+		if set(size) == nil {
+			return
+		}
+	}
+}
+
 func (c *packetConn) SplicePackets(ctx context.Context, options buf.RawPacketOptions) (bool, error) {
 	native, ok := c.PacketConn.(*stun.UDPNatConn)
 	if !ok || options.Socket == nil || ctx.Err() != nil {
@@ -76,9 +86,8 @@ func (c *packetConn) SplicePackets(ctx context.Context, options buf.RawPacketOpt
 	if options.Downlink != nil {
 		counters.WriteCounters = []N.CountFunc{options.Downlink}
 	}
-	// Match sing-box's 8 MiB socket buffer request at native handoff.
-	_ = options.Socket.SetReadBuffer(8 << 20)
-	_ = options.Socket.SetWriteBuffer(8 << 20)
+	setPacketSocketBuffer(options.Socket.SetReadBuffer)
+	setPacketSocketBuffer(options.Socket.SetWriteBuffer)
 	attached := native.Splice(packetSpliceSocket{options.Socket}, stun.SplicePacketOptions{
 		SpliceOptions: counters,
 		NAT:           nat,
