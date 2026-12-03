@@ -91,6 +91,16 @@ func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
+func (w *TCPWriter) StreamSpliceSink() buf.RawStreamSink {
+	writer, ok := w.Writer.(buf.RawStreamWriter)
+	if !ok {
+		return buf.RawStreamSink{}
+	}
+	sink := writer.StreamSpliceSink()
+	sink.Count = buf.AddStreamCounter(sink.Count, w.Counter)
+	return sink
+}
+
 // ReadFromRaw retains inbound accounting when a native stack takes over the
 // already-unframed download stream. Other writers decline without consuming it.
 func (w *TCPWriter) ReadFromRaw(ctx context.Context, source net.Conn, progress func(int64)) (int64, bool, error) {

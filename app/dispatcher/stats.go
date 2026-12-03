@@ -19,6 +19,16 @@ func (w *SizeStatWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return w.Writer.WriteMultiBuffer(mb)
 }
 
+func (w *SizeStatWriter) StreamSpliceSink() buf.RawStreamSink {
+	writer, ok := w.Writer.(buf.RawStreamWriter)
+	if !ok {
+		return buf.RawStreamSink{}
+	}
+	sink := writer.StreamSpliceSink()
+	sink.Count = buf.AddStreamCounter(sink.Count, w.Counter)
+	return sink
+}
+
 func (w *SizeStatWriter) PacketSpliceSink() buf.RawPacketSink {
 	writer, ok := w.Writer.(buf.RawPacketWriter)
 	if !ok {

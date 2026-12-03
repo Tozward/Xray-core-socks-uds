@@ -5,7 +5,65 @@ import (
 	"net"
 	"net/netip"
 	"time"
+
+	"github.com/xtls/xray-core/features/stats"
 )
+
+// RawStreamSplicer owns both ends of a native TCP handoff. A declined
+// handoff leaves the original socket usable by the ordinary copy path.
+type RawStreamSplicer interface {
+	SpliceStream(context.Context, RawStreamOptions) (bool, error)
+}
+
+type RawStreamOptions struct {
+	Socket      *net.TCPConn
+	DrainCached func() error
+	Uplink      func(int64)
+	Downlink    func(int64)
+}
+
+type RawStreamSource struct {
+	Splicer     RawStreamSplicer
+	Count       func(int64)
+	DrainCached func(Writer) error
+}
+
+type RawStreamSink struct {
+	Splicer RawStreamSplicer
+	Count   func(int64)
+}
+
+type RawStreamReader interface {
+	StreamSpliceSource() RawStreamSource
+}
+
+type RawStreamWriter interface {
+	StreamSpliceSink() RawStreamSink
+}
+
+func AddStreamCounter(next func(int64), counter stats.Counter) func(int64) {
+	if counter == nil {
+		return next
+	}
+	return func(n int64) {
+		counter.Add(n)
+		if next != nil {
+			next(n)
+		}
+	}
+}
+
+func (r *TimeoutWrapperReader) StreamSpliceSource() RawStreamSource {
+	// The dispatcher has finished reading. A timed-out sniff may still
+	// own a pending goroutine or its result, so the caller must copy normally.
+	reader, ok := r.Reader.(RawStreamReader)
+	if !ok || r.done != nil {
+		return RawStreamSource{}
+	}
+	source := reader.StreamSpliceSource()
+	source.Count = AddStreamCounter(source.Count, r.Counter)
+	return source
+}
 
 // RawPacketSplicer is an optional bidirectional handoff for a packet link.
 // If it declines, the caller still owns the socket and may use ordinary IO.

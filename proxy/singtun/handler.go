@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -86,12 +87,25 @@ func (h *Handler) Start() error {
 	if err != nil {
 		return errors.New("sing-tun: open device").Base(err)
 	}
+	warnUnsupportedTunOptions(options, runtime.GOOS)
 	run, err := h.startDevice(device, options)
 	if err != nil {
 		return err
 	}
 	h.run = run
 	return nil
+}
+
+func warnUnsupportedTunOptions(options stun.Options, platform string) {
+	switch platform {
+	case "darwin", "ios", "windows":
+		if options.GSO {
+			options.Logger.Warn("gso ignored on ", platform, ": native sing-tun GSO requires a Linux TUN queue")
+		}
+		if options.MultiQueue {
+			options.Logger.Warn("multiQueue ignored on ", platform, ": native sing-tun multi-queue requires Linux TUN")
+		}
+	}
 }
 
 func (h *Handler) options() stun.Options {

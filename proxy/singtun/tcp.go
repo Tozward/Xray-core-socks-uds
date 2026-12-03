@@ -4,6 +4,8 @@ package singtun
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"syscall"
 
@@ -19,6 +21,57 @@ type tcpConn struct {
 	*stun.GoConn
 	source      net.Addr
 	destination net.Addr
+}
+
+func (c *tcpConn) StreamSpliceSource() buf.RawStreamSource {
+	return buf.RawStreamSource{Splicer: c}
+}
+
+func (c *tcpConn) StreamSpliceSink() buf.RawStreamSink {
+	return buf.RawStreamSink{Splicer: c}
+}
+
+// streamSpliceSocket leaves the original open if GoConn declines. After a
+// successful install, the engine removes the Go netpoll FD and owns its duplicate.
+type streamSpliceSocket struct{ *net.TCPConn }
+
+func (s *streamSpliceSocket) Attach(io.Closer) (io.Closer, bool) { return s.TCPConn, true }
+func (*streamSpliceSocket) Detach()                              {}
+
+func (c *tcpConn) SpliceStream(ctx context.Context, options buf.RawStreamOptions) (bool, error) {
+	if options.Socket == nil || !c.GoConn.SupportsDirectionalSplice() {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	if options.DrainCached != nil {
+		if err := options.DrainCached(); err != nil {
+			return true, err
+		}
+	}
+	done := make(chan error, 1)
+	native := stun.SpliceOptions{OnClose: func(err error) { done <- err }}
+	if options.Uplink != nil {
+		native.ReadCounters = []N.CountFunc{options.Uplink}
+	}
+	if options.Downlink != nil {
+		native.WriteCounters = []N.CountFunc{options.Downlink}
+	}
+	if !c.GoConn.Splice(&streamSpliceSocket{TCPConn: options.Socket}, native) {
+		// The prefix, if any, was already forwarded once by the normal writer.
+		return false, nil
+	}
+	stop := context.AfterFunc(ctx, func() { _ = c.GoConn.Close() })
+	defer stop()
+	err := <-done
+	if errors.Is(err, io.EOF) {
+		return true, nil
+	}
+	if errors.Is(err, net.ErrClosed) && ctx.Err() != nil {
+		return true, ctx.Err()
+	}
+	return true, err
 }
 
 func (c *tcpConn) LocalAddr() net.Addr  { return c.destination }

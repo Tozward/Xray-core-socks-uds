@@ -71,6 +71,30 @@ func (r *cachedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	return r.reader.ReadMultiBuffer()
 }
 
+func (r *cachedReader) StreamSpliceSource() buf.RawStreamSource {
+	reader, ok := r.reader.(buf.RawStreamReader)
+	if !ok {
+		return buf.RawStreamSource{}
+	}
+	source := reader.StreamSpliceSource()
+	if source.Splicer != nil {
+		drain := source.DrainCached
+		source.DrainCached = func(writer buf.Writer) error {
+			// Sniffing already accounted for this prefix on the inbound.
+			if cached := r.readInternal(); cached != nil {
+				if err := writer.WriteMultiBuffer(cached); err != nil {
+					return err
+				}
+			}
+			if drain != nil {
+				return drain(writer)
+			}
+			return nil
+		}
+	}
+	return source
+}
+
 func (r *cachedReader) PacketSpliceSource() buf.RawPacketSource {
 	reader, ok := r.reader.(buf.RawPacketReader)
 	if !ok {

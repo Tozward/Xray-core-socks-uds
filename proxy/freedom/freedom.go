@@ -414,6 +414,22 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}, plcy.Timeouts.ConnectionIdle)
 
+	if destination.Network == net.Network_TCP && len(outbounds) == 1 && !h.usesDialerProxy &&
+		h.config.Fragment == nil && h.config.ProxyProtocol == 0 && useSplice.Load() && inbound != nil &&
+		inbound.CanSpliceCopy == 1 {
+		spliceCtx := ctx
+		if newCtx != nil {
+			spliceCtx = newCtx
+		}
+		if handled, err := spliceStream(spliceCtx, inbound, link, conn, timer); handled {
+			timer.SetTimeout(0)
+			if err != nil {
+				return errors.New("connection ends").Base(err)
+			}
+			return nil
+		}
+	}
+
 	if destination.Network == net.Network_UDP && h.canSplicePackets(defaultRule, len(outbounds)) {
 		spliceCtx := ctx
 		if newCtx != nil {

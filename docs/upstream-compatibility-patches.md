@@ -247,3 +247,19 @@ disabled, 128 KiB delivered 150.3 and 179.2 MB/s versus 104.2 and
 frame drops. In the 128 KiB profile, `runtime.netpoll` accounted for
 1.43% of cumulative CPU samples. The conditional Phase 2.4 Direct TCP
 full-duplex splice is out of scope for this release.
+## 2026-12-03 — Native Direct TCP and platform warnings
+
+The Direct outbound can hand a plain TCP connection to the optional Sing
+adapter as a full duplex splice. This is restricted to the single native
+stream represented by both halves of the routed link. The timeout reader
+declines ownership while a sniff read or its result is pending. The
+dispatcher drains a completed sniff prefix through the counted outbound
+writer before ownership transfers, so native counters begin after the
+prefix. Preserve the outbound and inbound activity timers, stats and
+ordinary copying fallback. Other outbounds continue to use their
+existing handoffs, including separate Vision upload and download.
+
+The Sing adapter surfaces the stack's startup warning for unavailable
+local TCP jumbo frames. Windows and Darwin owned devices also warn when
+GSO or multi-queue was explicitly requested and is ignored. Invalid or
+host-owned external descriptor flags keep their existing error.
