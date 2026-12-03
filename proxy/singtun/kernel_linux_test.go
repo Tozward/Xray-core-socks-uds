@@ -140,17 +140,17 @@ func kernelDial(t testing.TB, ip netip.Addr, port int) *net.TCPConn {
 	return conn.(*net.TCPConn)
 }
 
-func assertNativeHandoff(t testing.TB) {
+func assertNativeDirectFullHandoff(t testing.TB) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		traces := make([]byte, 1<<20)
 		n := runtime.Stack(traces, true)
-		if strings.Contains(string(traces[:n]), "(*tcpConn).ReadFromRaw") {
+		if strings.Contains(string(traces[:n]), "(*tcpConn).SpliceStream") {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("live native download did not reach the protocol-ready engine handoff")
+			t.Fatal("live native Direct TCP stream did not reach the full-duplex engine handoff")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -173,7 +173,7 @@ func TestNativeKernelFDAndRawTransfer(t *testing.T) {
 			if err := <-written; err != nil {
 				t.Fatal(err)
 			}
-			assertNativeHandoff(t)
+			assertNativeDirectFullHandoff(t)
 			_ = conn.Close()
 		}
 		assertCounter(t, instance, "inbound>>>"+integrationTag+">>>traffic>>>downlink", 1)
