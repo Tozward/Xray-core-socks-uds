@@ -2,6 +2,8 @@ github.com/Tozward/sing-tun v0.9.7-0.20261203043050-39c0a58971f8 h1:NQh36iNrkt4L
 github.com/Tozward/sing-tun v0.9.7-0.20261203043050-39c0a58971f8/go.mod h1:4zbFh2PyjeJikVCvcjdOC+wL71Jg6Kw+z5OKrLRdfOk=
 github.com/Tozward/sing-tun v0.9.7-0.20261203193404-c43beafba6fc h1:WLgDDUOm3epDWXBLT4qprEvzIGMQagC2JQWWVKC1ZNM=
 github.com/Tozward/sing-tun v0.9.7-0.20261203193404-c43beafba6fc/go.mod h1:4zbFh2PyjeJikVCvcjdOC+wL71Jg6Kw+z5OKrLRdfOk=
+github.com/Tozward/sing-tun v0.9.7-0.20261204115713-ff41e8d32616 h1:V4cPSN1YfPZ8qOCFq7XnMrTj2E2BmoN76mv/aF1IThk=
+github.com/Tozward/sing-tun v0.9.7-0.20261204115713-ff41e8d32616/go.mod h1:4zbFh2PyjeJikVCvcjdOC+wL71Jg6Kw+z5OKrLRdfOk=
 github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e h1:5mgtR5gwIgBKMiGI1QdXldZZ+SNor06Nbu1wCBulQBg=
 github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e/go.mod h1:x7qxEvX6MCVtDuBKHj3E+88+BtrbEMuAL5qGUKItjW8=
 github.com/bufbuild/protocompile v0.14.1 h1:iA73zAf/fyljNjQKwYzUHD6AD4R8KMasmwa/FBatYVw=

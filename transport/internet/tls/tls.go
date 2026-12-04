@@ -51,11 +51,10 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	mb = buf.Compact(mb)
-	mb, err := buf.WriteMultiBuffer(c, mb)
-	buf.ReleaseMulti(mb)
-	return err
+	return buf.WriteMultiBufferCoalesced(c, mb)
 }
+
+func (*Conn) CoalescedStreamWriter() {}
 
 func (c *Conn) HandshakeContextServerName(ctx context.Context) string {
 	if err := c.HandshakeContext(ctx); err != nil {
@@ -85,6 +84,12 @@ type UConn struct {
 	*utls.UConn
 	suppressCloseNotify atomic.Bool
 }
+
+func (c *UConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	return buf.WriteMultiBufferCoalesced(c, mb)
+}
+
+func (*UConn) CoalescedStreamWriter() {}
 
 var _ Interface = (*UConn)(nil)
 

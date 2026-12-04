@@ -175,6 +175,9 @@ func NewWriter(writer io.Writer) Writer {
 
 	iConn := writer
 	if statConn, ok := writer.(*stat.CounterConnection); ok {
+		if _, ok := statConn.Connection.(CoalescedStreamWriter); ok {
+			return &coalescedCounterWriter{writer: statConn}
+		}
 		iConn = statConn.Connection
 	}
 

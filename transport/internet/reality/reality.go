@@ -26,6 +26,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/reality"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -39,6 +40,12 @@ type Conn struct {
 	*reality.Conn
 	suppressCloseNotify atomic.Bool
 }
+
+func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	return buf.WriteMultiBufferCoalesced(c, mb)
+}
+
+func (*Conn) CoalescedStreamWriter() {}
 
 func (c *Conn) SuppressCloseNotify() {
 	c.suppressCloseNotify.Store(true)
@@ -75,6 +82,12 @@ type UConn struct {
 	Verified            bool
 	suppressCloseNotify atomic.Bool
 }
+
+func (c *UConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	return buf.WriteMultiBufferCoalesced(c, mb)
+}
+
+func (*UConn) CoalescedStreamWriter() {}
 
 func (c *UConn) SuppressCloseNotify() {
 	c.suppressCloseNotify.Store(true)

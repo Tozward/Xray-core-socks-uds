@@ -21,6 +21,8 @@ type tcpConn struct {
 	*stun.GoConn
 	source      net.Addr
 	destination net.Addr
+	readVec     [8][]byte
+	readBytes   int64
 }
 
 func (c *tcpConn) StreamSpliceSource() buf.RawStreamSource {
@@ -77,16 +79,21 @@ func (c *tcpConn) SpliceStream(ctx context.Context, options buf.RawStreamOptions
 func (c *tcpConn) LocalAddr() net.Addr  { return c.destination }
 func (c *tcpConn) RemoteAddr() net.Addr { return c.source }
 
-// ReadMultiBuffer lets a single native read fill up to 32 KiB of Xray-owned
-// storage. ReadVector may return a partial batch when only some data is ready.
+// ReadMultiBuffer grows its read batch based on total bytes read. The caller
+// must serialize reads, as with GoConn.ReadVector.
 func (c *tcpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	var owned [4]*buf.Buffer
-	var vector [len(owned)][]byte
-	for i := range owned {
+	batch := readBatchForBytes(c.readBytes)
+	var owned [8]*buf.Buffer
+	for i := 0; i < batch; i++ {
 		owned[i] = buf.New()
-		vector[i] = owned[i].Extend(buf.Size)
+		c.readVec[i] = owned[i].Extend(buf.Size)
 	}
-	n, err := c.GoConn.ReadVector(vector[:])
+	n, err := c.GoConn.ReadVector(c.readVec[:batch])
+	clear(c.readVec[:batch])
+	// Saturate the cumulative count once the largest batch is reached.
+	if n > 0 && c.readBytes < 512<<10 {
+		c.readBytes = min(c.readBytes+int64(n), 512<<10)
+	}
 	used := 0
 	for n > 0 {
 		size := min(n, buf.Size)
@@ -94,7 +101,7 @@ func (c *tcpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		n -= size
 		used++
 	}
-	for i := used; i < len(owned); i++ {
+	for i := used; i < batch; i++ {
 		owned[i].Release()
 		owned[i] = nil
 	}
@@ -102,6 +109,16 @@ func (c *tcpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		return nil, err
 	}
 	return owned[:used], err
+}
+
+func readBatchForBytes(n int64) int {
+	if n < 64<<10 {
+		return 2
+	}
+	if n < 512<<10 {
+		return 4
+	}
+	return 8
 }
 
 func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
