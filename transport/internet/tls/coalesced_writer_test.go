@@ -1,8 +1,9 @@
 package tls
 
 import (
-	"github.com/xtls/xray-core/common/buf"
 	"testing"
+
+	"github.com/xtls/xray-core/common/buf"
 )
 
 func TestCoalescedTLSWriterInterfaces(t *testing.T) {

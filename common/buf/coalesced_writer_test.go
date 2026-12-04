@@ -70,6 +70,7 @@ func TestCoalescedWriterBatchesAndCounters(t *testing.T) {
 		}
 	}
 }
+
 func TestCoalescedWriterPartialFailure(t *testing.T) {
 	c := &countingConn{fail: true}
 	counter := new(countedValue)
@@ -84,6 +85,7 @@ func TestCoalescedWriterPartialFailure(t *testing.T) {
 		}
 	}
 }
+
 func TestCoalescedWriterChunksAndEmpty(t *testing.T) {
 	c := new(countingConn)
 	mb := chunks(9, Size)
@@ -95,6 +97,7 @@ func TestCoalescedWriterChunksAndEmpty(t *testing.T) {
 		t.Fatal(c.calls)
 	}
 }
+
 func TestCoalescedWriterSingleBufferDirect(t *testing.T) {
 	b := New()
 	_, _ = b.WriteString("hello")
@@ -117,6 +120,7 @@ func (w *pointerWriter) Write(p []byte) (int, error) {
 	w.same = len(p) > 0 && &p[0] == w.ptr
 	return len(p), nil
 }
+
 func TestStatTCPDispatchUnchanged(t *testing.T) {
 	w := NewWriter(&stat.CounterConnection{Connection: &net.TCPConn{}})
 	if _, ok := w.(*BufferToBytesWriter); !ok {

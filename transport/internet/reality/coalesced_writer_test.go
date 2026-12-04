@@ -1,8 +1,9 @@
 package reality
 
 import (
-	"github.com/xtls/xray-core/common/buf"
 	"testing"
+
+	"github.com/xtls/xray-core/common/buf"
 )
 
 func TestCoalescedRealityWriterInterfaces(t *testing.T) {
