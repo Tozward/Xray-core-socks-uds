@@ -157,10 +157,30 @@ func (c *tcpConn) spliceDirection(ctx context.Context, source net.Conn, progress
 	}}
 	complete := func(err error) { done <- err }
 	var accepted bool
+	// Vision's two raw copy paths hand off the same TCP socket independently.
+	// Use the optional ownership contract only when the Sing dependency
+	// supports both directions; older versions retain the original socket.
+	owned, supportsOwnership := any(c.GoConn).(interface {
+		SpliceUploadOwned(syscall.Conn, stun.UploadSpliceOptions) bool
+		SpliceDownloadOwned(syscall.Conn, stun.DownloadSpliceOptions) bool
+	})
+	if _, tcp := peer.(*net.TCPConn); !tcp || !buf.RawSocketOwnership(ctx) {
+		supportsOwnership = false
+	}
 	if upload {
-		accepted = c.GoConn.SpliceUpload(peer, stun.UploadSpliceOptions{ReadCounters: counters, OnWriteDone: complete})
+		options := stun.UploadSpliceOptions{ReadCounters: counters, OnWriteDone: complete}
+		if supportsOwnership {
+			accepted = owned.SpliceUploadOwned(peer, options)
+		} else {
+			accepted = c.GoConn.SpliceUpload(peer, options)
+		}
 	} else {
-		accepted = c.GoConn.SpliceDownload(peer, stun.DownloadSpliceOptions{WriteCounters: counters, OnReadDone: complete})
+		options := stun.DownloadSpliceOptions{WriteCounters: counters, OnReadDone: complete}
+		if supportsOwnership {
+			accepted = owned.SpliceDownloadOwned(peer, options)
+		} else {
+			accepted = c.GoConn.SpliceDownload(peer, options)
+		}
 	}
 	if !accepted {
 		return 0, false, nil

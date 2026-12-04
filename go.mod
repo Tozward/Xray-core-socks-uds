@@ -82,4 +82,4 @@ tool (
 	google.golang.org/protobuf/cmd/protoc-gen-go
 )
 
-replace github.com/sagernet/sing-tun => github.com/Tozward/sing-tun v0.9.7-0.20261203043050-39c0a58971f8
+replace github.com/sagernet/sing-tun => github.com/Tozward/sing-tun v0.9.7-0.20261203193404-c43beafba6fc

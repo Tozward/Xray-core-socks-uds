@@ -5,6 +5,7 @@ import (
 	"context"
 	gotls "crypto/tls"
 	"encoding/base64"
+	stdnet "net"
 	"strings"
 	"sync"
 	"time"
@@ -415,6 +416,25 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 	if newCtx != nil {
 		ctx = newCtx
+	}
+	// The raw socket may only be transferred when the outer transport can
+	// suppress close_notify and directly owns the same TCPConn. More complex
+	// wrappers retain their existing caller-owned behavior.
+	if nativeUplink && h.encryption == nil {
+		var raw stdnet.Conn
+		switch outer := stat.TryUnwrapStatsConn(conn).(type) {
+		case *tls.Conn:
+			raw = outer.NetConn()
+		case *tls.UConn:
+			raw = outer.NetConn()
+		case *reality.Conn:
+			raw = outer.NetConn()
+		case *reality.UConn:
+			raw = outer.NetConn()
+		}
+		if _, ok := raw.(*stdnet.TCPConn); ok {
+			ctx = buf.ContextWithRawSocketOwnership(ctx)
+		}
 	}
 
 	if err := task.Run(ctx, postRequest, task.OnSuccess(getResponse, task.Close(clientWriter))); err != nil {
