@@ -9,8 +9,10 @@ import (
 // These two capabilities are deliberately separate. The inbound only vouches
 // for its fixed original packet tuple; freedom must independently opt in for a
 // specific direct outbound before the system dialer can narrow the socket.
-type nativeUDPIPv4InboundKey struct{}
-type nativeUDPIPv4DialKey struct{}
+type (
+	nativeUDPIPv4InboundKey struct{}
+	nativeUDPIPv4DialKey    struct{}
+)
 
 func ContextWithNativeUDPIPv4Inbound(ctx context.Context, target net.Destination) context.Context {
 	return context.WithValue(ctx, nativeUDPIPv4InboundKey{}, target)

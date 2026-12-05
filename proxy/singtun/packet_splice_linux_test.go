@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -113,9 +114,7 @@ func testKernelDirectUDPSplice(t *testing.T, idleSeconds uint32, fake bool) {
 			t.Fatal(err)
 		}
 	}
-	waitKernelUDPSplices(t, len(ports))
-
-	replies := make(map[string]netip.AddrPort)
+	peers := make([]netip.AddrPort, len(endpoints))
 	for index, server := range endpoints {
 		_ = server.SetDeadline(deadline)
 		var packet [128]byte
@@ -123,6 +122,17 @@ func testKernelDirectUDPSplice(t *testing.T, idleSeconds uint32, fake bool) {
 		if err != nil || string(packet[:n]) != tags[index] {
 			t.Fatalf("endpoint %s received %q: %v", tags[index], packet[:n], err)
 		}
+		peers[index] = peer
+	}
+	// All endpoint requests arrived: now require the asynchronous handoffs to
+	// retire before replying. If fallback forwarding is still running its
+	// freedom handler remains blocked and the following check fails.
+	waitKernelUDPAsyncReturned(t, 350*time.Millisecond)
+	assertKernelUDPPeersBound(t, peers)
+
+	replies := make(map[string]netip.AddrPort)
+	for index, server := range endpoints {
+		peer := peers[index]
 		for _, reply := range []struct {
 			conn *net.UDPConn
 			peer netip.AddrPort
@@ -162,7 +172,8 @@ func testKernelDirectUDPSplice(t *testing.T, idleSeconds uint32, fake bool) {
 	assertSpliceCounter(t, manager, "inbound>>>"+integrationTag+">>>traffic>>>downlink", totalDown)
 
 	if idleSeconds == 1 {
-		waitKernelUDPSplices(t, 0)
+		waitKernelUDPPeersReleased(t, peers, 4*time.Second)
+		waitKernelUDPAsyncReturned(t, 4*time.Second)
 	} else {
 		closed := make(chan error, 1)
 		go func() { closed <- instance.Close() }()
@@ -174,7 +185,8 @@ func testKernelDirectUDPSplice(t *testing.T, idleSeconds uint32, fake bool) {
 		case <-time.After(time.Second):
 			t.Fatal("Core.Close blocked on active native UDP dispatch")
 		}
-		waitKernelUDPSplices(t, 0)
+		waitKernelUDPPeersReleased(t, peers, 4*time.Second)
+		waitKernelUDPAsyncReturned(t, 4*time.Second)
 	}
 }
 
@@ -188,18 +200,68 @@ func listenSpliceUDP(t *testing.T, network, address string) *net.UDPConn {
 	return conn
 }
 
-func waitKernelUDPSplices(t *testing.T, want int) {
+// On Linux a dual-stack wildcard UDP socket reserves its port against an
+// exclusive IPv4 bind. Check this while active, then wait until both ports
+// can be reserved together after idle expiration or stack close. This checks
+// actual socket ownership, not just the absence of blocked goroutines.
+func assertKernelUDPPeersBound(t *testing.T, peers []netip.AddrPort) {
 	t.Helper()
-	deadline := time.Now().Add(4 * time.Second)
+	for _, peer := range peers {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(peer.Port())})
+		if err == nil {
+			_ = conn.Close()
+			t.Fatalf("peer port %d was not held after async handoff", peer.Port())
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("peer port %d: unexpected bind error: %v", peer.Port(), err)
+		}
+	}
+}
+
+func waitKernelUDPPeersReleased(t *testing.T, peers []netip.AddrPort, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		var held []*net.UDPConn
+		var blocked error
+		for _, peer := range peers {
+			conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(peer.Port())})
+			if err != nil {
+				blocked = err
+				break
+			}
+			held = append(held, conn)
+		}
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+		if blocked == nil {
+			return
+		}
+		if !errors.Is(blocked, syscall.EADDRINUSE) || time.Now().After(deadline) {
+			t.Fatalf("native UDP peer sockets not released: %v", blocked)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Returning handlers plus subsequent verified replies establish the async
+// handoff behavior. This remains an indirect observation of splice selection;
+// the sing-tun public API does not expose per-flow splice counters.
+func waitKernelUDPAsyncReturned(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
 	stack := make([]byte, 1<<20)
 	for {
 		n := runtime.Stack(stack, true)
-		got := strings.Count(string(stack[:n]), "(*packetConn).SplicePackets(")
-		if got == want {
+		traces := string(stack[:n])
+		waiters := strings.Count(traces, "(*packetConn).SplicePackets(")
+		outbounds := strings.Count(traces, "proxy/freedom.(*Handler).Process(")
+		if waiters == 0 && outbounds == 0 {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("native packet splice waiters: got %d, want %d", got, want)
+			t.Fatalf("native UDP handoff did not return: splice waiters=%d, freedom handlers=%d", waiters, outbounds)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
