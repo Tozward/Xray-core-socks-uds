@@ -93,7 +93,11 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 				return nil
 			}
 		}
-		packetConn, err := lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())
+		network := srcAddr.Network()
+		if runtime.GOOS == "darwin" && nativeUDPIPv4Eligible(ctx, src, dest, destAddr, sockopt) {
+			network = "udp4"
+		}
+		packetConn, err := lc.ListenPacket(ctx, network, srcAddr.String())
 		var bindErr *BindError
 		if err != nil && runtime.GOOS == "windows" && go_errors.As(err, &bindErr) {
 			// Keep dual-stack UDP when possible. If the interface cannot bind both

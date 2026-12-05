@@ -133,7 +133,7 @@ func (h *Handler) options() stun.Options {
 // uses this same path in tests; it introduces no production forwarding shim.
 func (h *Handler) startDevice(device stun.Tun, options stun.Options) (*stackSession, error) {
 	ctx, cancel := context.WithCancel(h.ctx)
-	flows := &flowHandler{native: h.native, mtu: int(h.config.Mtu), policy: h.policy}
+	flows := &flowHandler{native: h.native, mtu: int(h.config.Mtu), policy: h.policy, udpSingleDestination: true}
 	if h.fakeDNSEnabled {
 		flows.fakeDNS, _ = core.MustFromContext(ctx).GetFeature((*dns.FakeDNSEngine)(nil)).(dns.FakeDNSEngine)
 	}
@@ -195,8 +195,10 @@ type flowHandler struct {
 	policy  HostPolicy
 	mtu     int
 	fakeDNS dns.FakeDNSEngine
-	mu      sync.Mutex
-	closed  bool
+	// Set only for the address-and-port-dependent NAT configured above.
+	udpSingleDestination bool
+	mu                   sync.Mutex
+	closed               bool
 }
 
 func (h *flowHandler) begin() bool {
@@ -225,6 +227,14 @@ func (h *flowHandler) JudgeFlow(protocol uint8, _, destination netip.AddrPort, _
 
 func (*flowHandler) NewDNSPacket([]byte, M.Socksaddr, M.Socksaddr, N.PacketWriter) {
 	// No DNS hijack verdict is emitted. Xray routing owns DNS interception.
+}
+
+func nativeUDPIPv4InboundEligible(platform string, singleDestination, fakeIP bool, conn N.PacketConn, source, destination M.Socksaddr) bool {
+	if platform != "darwin" || !singleDestination || fakeIP || !source.IsIPv4() || !destination.IsIPv4() || source.Addr.IsUnspecified() || destination.Addr.IsUnspecified() {
+		return false
+	}
+	_, ok := conn.(*stun.UDPNatConn)
+	return ok
 }
 
 func (h *flowHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
@@ -268,6 +278,12 @@ func (h *flowHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketCo
 			packetConn.fakeIP = engine.IsIPInIPPool(packetConn.destination.Address)
 		} else if h.fakeDNS != nil {
 			packetConn.fakeIP = h.fakeDNS.GetDomainFromFakeDNS(packetConn.destination.Address) != ""
+		}
+		// A different destination gets a different native NAT flow. This is an
+		// inbound provenance assertion, not permission for arbitrary outbounds
+		// to narrow their socket. FakeDNS can rewrite the target to another family.
+		if nativeUDPIPv4InboundEligible(runtime.GOOS, h.udpSingleDestination, packetConn.fakeIP, conn, source, destination) {
+			ctx = session.ContextWithNativeUDPIPv4Inbound(ctx, packetConn.destination)
 		}
 		packetConn.errorContext = ctx
 		ctx = session.TrackedConnectionError(ctx, packetConn)

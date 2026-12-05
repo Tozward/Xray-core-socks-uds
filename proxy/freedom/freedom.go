@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"io"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -54,9 +55,12 @@ func reloadEnvSettings() error {
 func init() {
 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
 		h := new(Handler)
-		if streamSettings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok && streamSettings.SocketSettings != nil {
-			h.resolveStrategy = streamSettings.SocketSettings.DomainStrategy
-			h.usesDialerProxy = len(streamSettings.SocketSettings.DialerProxy) > 0
+		if streamSettings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok {
+			h.usesUDPFinalMask = streamSettings.FinalMask != nil
+			if streamSettings.SocketSettings != nil {
+				h.resolveStrategy = streamSettings.SocketSettings.DomainStrategy
+				h.usesDialerProxy = len(streamSettings.SocketSettings.DialerProxy) > 0
+			}
 		}
 		if err := core.RequireFeatures(ctx, func(pm policy.Manager) error {
 			return h.Init(config.(*Config), pm)
@@ -97,11 +101,12 @@ type FinalRule struct {
 
 // Handler handles Freedom connections.
 type Handler struct {
-	policyManager   policy.Manager
-	config          *Config
-	finalRules      []*FinalRule
-	resolveStrategy internet.DomainStrategy
-	usesDialerProxy bool
+	policyManager    policy.Manager
+	config           *Config
+	finalRules       []*FinalRule
+	resolveStrategy  internet.DomainStrategy
+	usesDialerProxy  bool
+	usesUDPFinalMask bool
 }
 
 func buildFinalRule(config *FinalRuleConfig) (*FinalRule, error) {
@@ -363,7 +368,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 		}
 
-		rawConn, err := dialer.Dial(ctx, destination)
+		dialCtx := ctx
+		if runtime.GOOS == "darwin" && nativeUDPIPv4DialEligible(ctx, h, outbounds, destination, UDPOverride) {
+			dialCtx = session.ContextWithNativeUDPIPv4Dial(ctx, destination)
+		}
+		rawConn, err := dialer.Dial(dialCtx, destination)
 		if err != nil {
 			return err
 		}
