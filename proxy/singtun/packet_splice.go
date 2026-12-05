@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 
 	stun "github.com/sagernet/sing-tun"
 	M "github.com/sagernet/sing/common/metadata"
@@ -24,10 +25,18 @@ func (c *packetConn) PacketSpliceSink() buf.RawPacketSink {
 
 // The owner is private to a single handoff. Cancellation closes the NAT
 // connection, which releases the attached descriptor on the native engine.
-type packetSpliceSocket struct{ *net.UDPConn }
+type packetSpliceSocket struct {
+	*net.UDPConn
+	once sync.Once
+	err  error
+}
 
-func (s packetSpliceSocket) Attach(io.Closer) (io.Closer, bool) { return s.UDPConn, true }
-func (packetSpliceSocket) Detach()                              {}
+func (s *packetSpliceSocket) Attach(io.Closer) (io.Closer, bool) { return s, true }
+func (*packetSpliceSocket) Detach()                              {}
+func (s *packetSpliceSocket) Close() error {
+	s.once.Do(func() { s.err = s.UDPConn.Close() })
+	return s.err
+}
 
 // Try smaller socket buffers on systems with a lower kernel limit. Buffer
 // sizing is best-effort and must not prevent the packet handoff.
@@ -79,7 +88,15 @@ func (c *packetConn) SplicePackets(ctx context.Context, options buf.RawPacketOpt
 		}
 	}
 	done := make(chan error, 1)
-	counters := stun.SpliceOptions{OnClose: func(err error) { done <- err }}
+	counters := stun.SpliceOptions{OnClose: func(err error) {
+		if c.asyncManaged {
+			c.completeAsync(err)
+		}
+		select {
+		case done <- err:
+		default:
+		}
+	}}
 	if options.Uplink != nil {
 		counters.ReadCounters = []N.CountFunc{options.Uplink}
 	}
@@ -88,7 +105,7 @@ func (c *packetConn) SplicePackets(ctx context.Context, options buf.RawPacketOpt
 	}
 	setPacketSocketBuffer(options.Socket.SetReadBuffer)
 	setPacketSocketBuffer(options.Socket.SetWriteBuffer)
-	attached := native.Splice(packetSpliceSocket{options.Socket}, stun.SplicePacketOptions{
+	attached := native.Splice(&packetSpliceSocket{UDPConn: options.Socket}, stun.SplicePacketOptions{
 		SpliceOptions: counters,
 		NAT:           nat,
 		Timeout:       options.Timeout,
@@ -98,12 +115,18 @@ func (c *packetConn) SplicePackets(ctx context.Context, options buf.RawPacketOpt
 		c.handshakeDone = true
 		handshakeErr = N.ReportHandshakeSuccess(native)
 	}
+	if attached && handshakeErr == nil {
+		handshakeErr = ctx.Err()
+	}
 	c.writeMu.Unlock()
 	if !attached {
 		return false, nil
 	}
 	if handshakeErr != nil {
 		_ = native.Close()
+	}
+	if c.asyncManaged && handshakeErr == nil {
+		return true, c.acceptAsync()
 	}
 	stop := context.AfterFunc(ctx, func() { _ = native.Close() })
 	defer stop()

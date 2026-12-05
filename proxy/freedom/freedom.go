@@ -396,7 +396,12 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			return errors.New("failed to set PROXY protocol v", version).Base(err)
 		}
 	}
-	defer conn.Close()
+	closeConn := true
+	defer func() {
+		if closeConn {
+			_ = conn.Close()
+		}
+	}()
 	errors.LogInfo(ctx, "connection opened to ", destination, ", local endpoint ", conn.LocalAddr(), ", remote endpoint ", conn.RemoteAddr())
 
 	var newCtx context.Context
@@ -435,7 +440,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		if newCtx != nil {
 			spliceCtx = newCtx
 		}
-		if handled, err := h.splicePackets(spliceCtx, link, conn, UDPOverride, destination, outGateway, timer, plcy.Timeouts.ConnectionIdle); handled {
+		if handled, asyncOwned, err := h.splicePackets(spliceCtx, link, conn, UDPOverride, destination, outGateway, timer, plcy.Timeouts.ConnectionIdle); handled {
+			if asyncOwned {
+				closeConn = false
+			}
 			timer.SetTimeout(0)
 			if err != nil {
 				return errors.New("connection ends").Base(err)

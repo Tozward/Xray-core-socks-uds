@@ -25,16 +25,16 @@ func (h *Handler) canSplicePackets(defaultRule *FinalRule, outboundCount int) bo
 	return true
 }
 
-func (h *Handler) splicePackets(ctx context.Context, link *transport.Link, conn stat.Connection, override, destination net.Destination, gateway net.Address, timer *signal.ActivityTimer, timeout time.Duration) (bool, error) {
+func (h *Handler) splicePackets(ctx context.Context, link *transport.Link, conn stat.Connection, override, destination net.Destination, gateway net.Address, timer *signal.ActivityTimer, timeout time.Duration) (bool, bool, error) {
 	reader, readOK := link.Reader.(buf.RawPacketReader)
 	writer, writeOK := link.Writer.(buf.RawPacketWriter)
 	if !readOK || !writeOK || ctx.Err() != nil {
-		return false, nil
+		return false, false, nil
 	}
 	source := reader.PacketSpliceSource()
 	sink := writer.PacketSpliceSink()
 	if source.Splicer == nil || source.Splicer != sink.Splicer {
-		return false, nil
+		return false, false, nil
 	}
 
 	socket := conn
@@ -45,29 +45,38 @@ func (h *Handler) splicePackets(ctx context.Context, link *transport.Link, conn 
 	}
 	wrapper, ok := socket.(*net.PacketConnWrapper)
 	if !ok {
-		return false, nil
+		return false, false, nil
 	}
 	udp, ok := wrapper.PacketConn.(*net.UDPConn)
 	if !ok {
-		return false, nil
+		return false, false, nil
 	}
 	target, ok := wrapper.Dest.(*net.UDPAddr)
 	if !ok || !target.AddrPort().IsValid() || target.Zone != "" {
-		return false, nil
+		return false, false, nil
+	}
+	async := false
+	if splicer, ok := source.Splicer.(interface{ PacketSpliceAsync() bool }); ok {
+		async = splicer.PacketSpliceAsync()
+	}
+	progressTimer := timer
+	if async {
+		progressTimer = nil
 	}
 	options := buf.RawPacketOptions{
 		Socket: udp, Destination: target.AddrPort(),
 		Redirect: override.Address != nil || override.Port != 0, Rewritten: source.Rewritten,
 		Timeout:  timeout,
-		Uplink:   packetSpliceProgress(timer, source.Count, writeCounter),
-		Downlink: packetSpliceProgress(timer, sink.Count, readCounter),
+		Uplink:   packetSpliceProgress(progressTimer, source.Count, writeCounter),
+		Downlink: packetSpliceProgress(progressTimer, sink.Count, readCounter),
 	}
 	if source.DrainCached != nil {
 		options.DrainCached = func() error {
 			return source.DrainCached(NewPacketWriter(conn, h, nil, override, destination, gateway))
 		}
 	}
-	return source.Splicer.SplicePackets(ctx, options)
+	handled, err := source.Splicer.SplicePackets(ctx, options)
+	return handled, handled && async && err == nil, err
 }
 
 func packetSpliceProgress(timer *signal.ActivityTimer, count func(int64), outbound stats.Counter) func(int64) {
@@ -78,6 +87,8 @@ func packetSpliceProgress(timer *signal.ActivityTimer, count func(int64), outbou
 		if outbound != nil {
 			outbound.Add(n)
 		}
-		timer.Update()
+		if timer != nil {
+			timer.Update()
+		}
 	}
 }

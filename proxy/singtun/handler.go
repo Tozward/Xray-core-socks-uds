@@ -260,6 +260,8 @@ func (h *flowHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketCo
 	}
 	packetConn, err := newPacketConn(conn, source, destination, h.mtu)
 	if err == nil {
+		packetConn.asyncManaged = true
+		packetConn.onClose = onClose
 		// Classify the original target before dispatch can replace it with a
 		// domain. Only addresses owned by the configured FakeDNS engine are fixed.
 		if engine, ok := h.fakeDNS.(dns.FakeDNSEngineRev0); ok {
@@ -270,6 +272,9 @@ func (h *flowHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketCo
 		packetConn.errorContext = ctx
 		ctx = session.TrackedConnectionError(ctx, packetConn)
 		h.native.HandleConnectionContext(ctx, packetConn, packetConn.destination)
+		if packetConn.asyncOwned.Load() {
+			return
+		}
 		err = packetConn.dispatchError()
 		if err == nil {
 			err = ctx.Err()
@@ -277,7 +282,9 @@ func (h *flowHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketCo
 	} else {
 		_ = conn.Close()
 	}
-	if onClose != nil {
+	if packetConn != nil {
+		packetConn.finish(err)
+	} else if onClose != nil {
 		onClose(err)
 	}
 }

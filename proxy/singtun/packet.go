@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	sbuf "github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -27,15 +28,22 @@ const packetBatchSize = 32 // Matches the sing-tun packet engine's batch size.
 // be copied once before being released to sing-tun's independent allocator.
 type packetConn struct {
 	N.PacketConn
-	waiter      N.PacketReadWaiter
-	batchRead   N.PacketBatchReadWaiter
-	batch       N.PacketBatchWriter
-	source      xnet.Destination
-	destination xnet.Destination
-	fakeIP      bool // Downlink keeps the original address and port for FakeDNS flows.
-	headroom    int
-	maxBorrowed int
-	writeMu     sync.Mutex
+	waiter        N.PacketReadWaiter
+	batchRead     N.PacketBatchReadWaiter
+	batch         N.PacketBatchWriter
+	source        xnet.Destination
+	destination   xnet.Destination
+	fakeIP        bool // Downlink keeps the original address and port for FakeDNS flows.
+	headroom      int
+	maxBorrowed   int
+	writeMu       sync.Mutex
+	asyncManaged  bool
+	asyncOwned    atomic.Bool
+	closeOnce     sync.Once
+	asyncMu       sync.Mutex
+	asyncFinished bool
+	asyncErr      error
+	onClose       N.CloseHandlerFunc
 	// The existing write lock orders the initial reply against outbound failure.
 	// An upstream reply must never race a rejection of its original request.
 	handshakeDone bool
@@ -45,6 +53,57 @@ type packetConn struct {
 	// small slice backing storage; larger batches allocate bounded scratch.
 	writePacket      [1]*sbuf.Buffer
 	writeDestination [1]M.Socksaddr
+}
+
+// PacketSpliceAsync indicates that this flow has a lifecycle callback which
+// can be handed to the native engine. Other packet adapters stay synchronous.
+func (c *packetConn) PacketSpliceAsync() bool { return c.asyncManaged }
+
+func (c *packetConn) finish(err error) {
+	c.closeOnce.Do(func() {
+		if c.onClose != nil {
+			c.onClose(err)
+		}
+	})
+}
+
+func (c *packetConn) completeAsync(err error) {
+	c.asyncMu.Lock()
+	if c.asyncFinished {
+		c.asyncMu.Unlock()
+		return
+	}
+	c.asyncFinished, c.asyncErr = true, err
+	owned := c.asyncOwned.Load()
+	c.asyncMu.Unlock()
+	if owned {
+		go c.finish(err)
+	}
+}
+
+func (c *packetConn) acceptAsync() error {
+	c.asyncMu.Lock()
+	if c.asyncFinished && c.asyncErr != nil {
+		err := c.asyncErr
+		c.asyncMu.Unlock()
+		return err
+	}
+	c.asyncOwned.Store(true)
+	finished, err := c.asyncFinished, c.asyncErr
+	c.asyncMu.Unlock()
+	if finished {
+		go c.finish(err)
+	}
+	return nil
+}
+
+// The engine owns the native session after a successful asynchronous handoff.
+// The TUN dispatcher's deferred Close must not tear down that session.
+func (c *packetConn) Close() error {
+	if c.asyncOwned.Load() {
+		return nil
+	}
+	return c.PacketConn.Close()
 }
 
 func newPacketConn(conn N.PacketConn, source, destination M.Socksaddr, mtu int) (*packetConn, error) {
