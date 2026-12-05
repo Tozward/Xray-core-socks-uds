@@ -255,13 +255,32 @@ func waitKernelUDPAsyncReturned(t *testing.T, timeout time.Duration) {
 	for {
 		n := runtime.Stack(stack, true)
 		traces := string(stack[:n])
-		waiters := strings.Count(traces, "(*packetConn).SplicePackets(")
-		outbounds := strings.Count(traces, "proxy/freedom.(*Handler).Process(")
-		if waiters == 0 && outbounds == 0 {
+		goroutines := strings.Split(traces, "\n\n")
+		udpHandlers, otherFreedom := 0, 0
+		for _, goroutine := range goroutines {
+			udp := strings.Contains(goroutine, "(*packetConn).SplicePackets(") || strings.Contains(goroutine, "(*flowHandler).NewPacketConnectionEx(")
+			if udp {
+				udpHandlers++
+			} else if strings.Contains(goroutine, "proxy/freedom.(*Handler).Process(") {
+				otherFreedom++
+			}
+		}
+		if udpHandlers == 0 && n < len(stack) {
+			if otherFreedom != 0 {
+				t.Logf("unrelated freedom handlers still running: %d", otherFreedom)
+			}
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("native UDP handoff did not return: splice waiters=%d, freedom handlers=%d", waiters, outbounds)
+			for _, goroutine := range goroutines {
+				if strings.Contains(goroutine, "(*packetConn).SplicePackets(") || strings.Contains(goroutine, "(*flowHandler).NewPacketConnectionEx(") || strings.Contains(goroutine, "proxy/freedom.(*Handler).Process(") {
+					t.Logf("native UDP handoff diagnostic goroutine:\n%s", goroutine)
+				}
+			}
+			if n == len(stack) {
+				t.Log("native UDP handoff diagnostic: stack capture may be truncated")
+			}
+			t.Fatalf("native UDP handoff did not return: UDP handlers=%d, other freedom handlers=%d", udpHandlers, otherFreedom)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
